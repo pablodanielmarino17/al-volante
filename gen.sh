@@ -36,8 +36,8 @@ android {
         applicationId = "com.pablo.alvolante"
         minSdk = 29
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "2.0"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     signingConfigs {
@@ -64,6 +64,7 @@ cat > 'proj/app/src/main/AndroidManifest.xml' <<'EOF_ALVOLANTE'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <application
         android:label="Al volante"
         android:icon="@drawable/ic_launcher"
@@ -157,16 +158,51 @@ class DidiReaderService : AccessibilityService() {
         super.onServiceConnected()
         overlay = Overlay(this)
         instance = this
+        lastDidiEvent = System.currentTimeMillis()
+        soloDidi()
         Zonas.cargar(this)
         h.post(tick)
+        h.postDelayed(autoApagado, 60000)
     }
 
     override fun onDestroy() {
         instance = null
         overlay?.hide()
-        Store.flushOnline(this)
         h.removeCallbacksAndMessages(null)
         super.onDestroy()
+    }
+
+    /** Seguridad: en cuanto conoce el paquete de DiDi, deja de recibir eventos de cualquier otra app (bancos incluidos). */
+    private fun soloDidi() {
+        val pk = Store.getS(this, "didi_pkg", "")
+        if (pk.isEmpty()) return
+        try {
+            val si = serviceInfo ?: return
+            si.packageNames = pk.split(",").filter { it.isNotBlank() }.toTypedArray()
+            serviceInfo = si
+        } catch (e: Exception) { }
+    }
+
+    private fun recordarDidi(pkg: String) {
+        val actual = Store.getS(this, "didi_pkg", "")
+        if (actual.split(",").contains(pkg)) return
+        Store.setS(this, "didi_pkg", if (actual.isEmpty()) pkg else actual + "," + pkg)
+        soloDidi()
+    }
+
+    /** Seguridad: si DiDi no aparece en pantalla por un rato, la lectura se apaga sola. */
+    private val autoApagado = object : Runnable {
+        override fun run() {
+            val min = Store.getD(this@DidiReaderService, "auto_off", 60.0)
+            if (min > 0 && System.currentTimeMillis() - lastDidiEvent > min * 60000) { apagar(); return }
+            h.postDelayed(this, 60000)
+        }
+    }
+
+    /** Apaga la lectura (la Accesibilidad de Al volante queda desactivada hasta que la vuelvas a prender). */
+    fun apagar() {
+        overlay?.hide()
+        try { disableSelf() } catch (e: Exception) { }
     }
 
     override fun onInterrupt() {}
@@ -182,6 +218,7 @@ class DidiReaderService : AccessibilityService() {
         if (pkg == packageName) return
         synchronized(seenPkgs) { if (seenPkgs.size < 40) seenPkgs.add(pkg) }
         if (!isDidi(pkg)) return
+        recordarDidi(pkg)
         lastDidiEvent = System.currentTimeMillis()
         // una ventana nueva de DiDi (por ejemplo, la tarjeta de un pedido) se lee enseguida
         if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || e.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) urgent = true
@@ -227,11 +264,10 @@ class DidiReaderService : AccessibilityService() {
         maybeOcr()
     }
 
-    /** Conectado ("Buscando") o en viaje: suma tiempo conectado y detecta si tomaste el último pedido. */
+    /** En viaje: detecta si tomaste el último pedido (sirve para aprender tus zonas). */
     private fun revisarEstado(lines: List<String>, now: Long) {
         val low = lines.joinToString(" ").lowercase()
         val enViaje = VIAJE.any { low.contains(it) }
-        if (enViaje || low.contains("buscando")) Store.marcarConectado(this, now)
         if (enViaje && pendingTs > 0 && now - pendingTs < 300000 && now - lastSeenReq > 1500) {
             Store.setTomado(this, pendingTs, true)
             pendingTs = 0
@@ -305,7 +341,7 @@ class DidiReaderService : AccessibilityService() {
     }
 
     private fun onOcrText(raw: List<String>) {
-        val own = listOf("por km ·", "min en total", "Destino:", "Combustible del viaje", "Rechazo libre", "Búsqueda lejana", "Zona peligrosa", "Zona: ")
+        val own = listOf("neto por hora", "min en total", "Destino:", "Te quedan", "Rechazo libre", "Búsqueda lejana", "Zona peligrosa", "Zona: ", "Mejor que el", "Estadística:")
         val lines = raw.map { it.trim() }.filter { l -> l.isNotEmpty() && own.none { l.contains(it) } }
         val now = System.currentTimeMillis()
         revisarEstado(lines, now)
@@ -375,13 +411,13 @@ class Overlay(private val ctx: Context) {
             if (bold) tv.typeface = Typeface.DEFAULT_BOLD
             box.addView(tv)
         }
-        line(Fmt.money(e.perKm) + " por km · " + Fmt.money(e.perHour) + " por hora", 17f, true)
+        line(Fmt.money(e.netoHora) + " neto por hora · tu vara " + Fmt.money(e.vara), 17f, true)
         line(Fmt.num(p.pKm + p.tKm, 1) + " km y " + (p.pMin + p.tMin) + " min en total (" + p.pMin + " min para buscarlo)", 14f, false)
+        line("Te quedan " + Fmt.money(e.neto) + " después de " + Fmt.money(e.comb) + " de combustible", 14f, false)
+        line(e.estadistica, 14f, false)
         line(e.zona, 14f, false)
         line(e.riesgo, 14f, true)
         line(e.extras, 14f, true)
-        val f = e.fuel
-        if (f != null) line("Combustible del viaje: " + Fmt.money(f) + " · te quedan " + Fmt.money(p.price - f), 14f, false)
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -429,22 +465,6 @@ object Ocr {
             cb(null)
         }
     }
-
-    /** Busca el kilometraje total: un número de 4 a 7 cifras, sin hora ni decimales. */
-    fun odometer(text: String, prev: Long?): Long? {
-        val rx = Regex("(?<![\\d:.,])(\\d[\\d .]{2,8}\\d)(?![\\d:,])")
-        val cands = ArrayList<Long>()
-        for (m in rx.findAll(text)) {
-            val v = m.groupValues[1].replace(" ", "").replace(".", "").toLongOrNull() ?: continue
-            if (v in 1000..999999) cands.add(v)
-        }
-        if (cands.isEmpty()) return null
-        if (prev != null) {
-            val near = cands.filter { it >= prev && it - prev < 3000 }.minByOrNull { it - prev }
-            if (near != null) return near
-        }
-        return cands.maxOrNull()
-    }
 }
 EOF_ALVOLANTE
 mkdir -p "proj/app/src/main/java/com/pablo/alvolante"
@@ -455,7 +475,6 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -463,7 +482,6 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -472,23 +490,18 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class MainActivity : Activity() {
     private lateinit var sv: ScrollView
     private lateinit var root: LinearLayout
     private var screen = "home"
-    private var camUri: Uri? = null
-    private var camFin = false
+    private var leyendoPlan = false
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun toast(s: String) { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
@@ -503,9 +516,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        val saved = b?.getString("camUri")
-        if (saved != null) camUri = Uri.parse(saved)
-        camFin = b?.getBoolean("camFin") ?: false
         screen = b?.getString("screen") ?: "home"
         sv = ScrollView(this)
         root = LinearLayout(this)
@@ -514,19 +524,30 @@ class MainActivity : Activity() {
         sv.addView(root)
         setContentView(sv)
         Zonas.cargar(this)
+        Store.limpiarViejo(this)
     }
 
     override fun onSaveInstanceState(o: Bundle) {
         super.onSaveInstanceState(o)
-        val u = camUri
-        if (u != null) o.putString("camUri", u.toString())
-        o.putBoolean("camFin", camFin)
         o.putString("screen", screen)
     }
 
     override fun onResume() {
         super.onResume()
         show(screen)
+        // cada vez que se abre la app, lee la planilla (si pasaron más de 2 minutos de la última lectura)
+        if (System.currentTimeMillis() - Plan.leidoTs(this) > 120000) leerPlanilla(false)
+    }
+
+    private fun leerPlanilla(avisar: Boolean) {
+        if (leyendoPlan) return
+        if (Plan.url(this).isEmpty()) { if (avisar) toast("Primero pegá el link de la planilla en Configuración."); return }
+        leyendoPlan = true
+        Plan.actualizar(this) { ok, msg ->
+            leyendoPlan = false
+            if (avisar || !ok) toast(msg)
+            if (!isFinishing) show(screen)
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -539,10 +560,7 @@ class MainActivity : Activity() {
         root.removeAllViews()
         when (s) {
             "vara" -> vara()
-            "jornada" -> jornada()
-            "comb" -> comb()
             "conf" -> conf()
-            "informe" -> informe()
             else -> home()
         }
         sv.scrollTo(0, 0)
@@ -709,10 +727,7 @@ class MainActivity : Activity() {
         return s.contains(packageName + "/")
     }
 
-    private fun octavos(n16: Double): String {
-        val n = Math.round(n16).toInt()
-        return when (n) { 0 -> "vacío"; 4 -> "¼"; 8 -> "½"; 12 -> "¾"; 16 -> "lleno"; else -> "" + n + "/16" }
-    }
+    private fun fechaHora(ts: Long): String = java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.US).format(java.util.Date(ts))
 
     // ---------- inicio ----------
     private fun home() {
@@ -729,27 +744,45 @@ class MainActivity : Activity() {
         chip.setOnClickListener { show("conf") }
         head.addView(chip)
 
-        val m = row()
-        m.setPadding(0, dp(10), 0, 0)
-        val hoy = Store.informe(this, 1).firstOrNull()
-        metric(m, "Hoy limpio (estimado)", if (hoy != null && hoy.viajes > 0) Fmt.money(hoy.limpio) else "—")
-        val tq = Store.tanque(this)
-        val n16 = tq.n16
-        val aut = tq.autonomiaKm
-        metric(m, "Combustible", if (n16 != null && aut != null) octavos(n16) + " · " + Fmt.num(aut, 0) + " km" else "—")
+        // lo que viene de la planilla
+        if (!Plan.tiene(this)) {
+            val box = card(AMBAR)
+            tv(box, "Falta conectar la planilla", 18f, true, AMBAR[1], 0)
+            tv(box, if (Plan.url(this).isEmpty()) "Pegá el link de la pestaña \"Al volante\" en Configuración." else if (leyendoPlan) "Leyendo…" else "Todavía no la pude leer. Revisá que tengas internet.", 14f, false, AMBAR[2], 4)
+            box.setOnClickListener { show("conf") }
+        } else {
+            val box = card(VERDE)
+            tv(box, "Meta de hoy (neta de combustible)", 13f, false, VERDE[2], 0)
+            tv(box, Fmt.money(Plan.num(this, "meta_hoy", 100000.0)), 28f, true, VERDE[1], 2)
+            val llevas = Plan.num(this, "hoy_neto", 0.0)
+            if (llevas > 0) {
+                val falta = Plan.num(this, "meta_hoy", 0.0) - llevas
+                tv(box, "Llevás " + Fmt.money(llevas) + (if (falta > 0) " · faltan " + Fmt.money(falta) else " · meta cumplida"), 15f, true, VERDE[1], 4)
+            }
+            val hs = Plan.num(this, "horas_necesarias", 0.0)
+            if (hs > 0) tv(box, "Al ritmo promedio (" + Fmt.money(Plan.netoHoraPromedio(this)) + " neto por hora) son unas " + Fmt.num(hs, 1) + " horas.", 14f, false, VERDE[2], 4)
+            val sem = Plan.num(this, "semana_meta", 0.0)
+            val semN = Plan.num(this, "semana_neto", 0.0)
+            if (sem > 0 && semN > 0) tv(box, "Semana: " + Fmt.money(semN) + " de " + Fmt.money(sem), 14f, false, VERDE[2], 2)
 
-        val x = Evaluator.exig(this)
+            val m = row()
+            metric(m, "Vara ahora (" + Evaluator.horaAhora() + " h)", Fmt.money(Evaluator.varaAhora(this)) + " /h")
+            metric(m, "Combustible por km", Fmt.money(Plan.costoKm(this)))
+            val mejores = Plan.mejoresHoras(this, 3)
+            if (mejores.isNotEmpty()) nota("Horas que mejor pagan: " + mejores.joinToString(", ") { it.first.toString() + " a " + (it.first + 1) + " h" })
+            nota("Planilla leída " + fechaHora(Plan.leidoTs(this)) + (if (leyendoPlan) " · actualizando…" else ""))
+        }
+
         val r1 = row()
         r1.setPadding(0, dp(6), 0, 0)
-        val meta = if (Evaluator.useH(this)) Fmt.money(Store.getD(this, "obj_h", 15000.0)) + " h" else Fmt.money(Store.getD(this, "obj_km", 1000.0)) + " km"
-        tile(r1, "🎯", "Tu vara", meta + " · " + arrayOf("Relajado", "Normal", "Exigente")[x], VERDE) { show("vara") }
-        tile(r1, "⏱", "Jornada", Store.tableroCorto(this), AZUL) { show("jornada") }
-        val r2 = row()
-        val k = Store.aprendizaje(this).kml
-        tile(r2, "⛽", "Combustible", if (k != null) Fmt.num(k, 1) + " km por litro" else "Aprendiendo", AMBAR) { show("comb") }
-        tile(r2, "⚙", "Configuración", "Lectura, permisos", GRIS) { show("conf") }
-        val r3 = row()
-        tile(r3, "📊", "Informe", "Limpio por hora, días y mejores horarios", VIOLETA) { show("informe") }
+        val x = Evaluator.exig(this)
+        tile(r1, "🎯", "Tu vara", Evaluator.EXIG_TXT[x] + " · zonas", VERDE) { show("vara") }
+        tile(r1, "⚙", "Configuración", "Planilla, lectura, seguridad", GRIS) { show("conf") }
+        if (on) btn("Apagar la lectura ahora (para usar el banco)") {
+            val s = DidiReaderService.instance
+            if (s != null) { s.apagar(); toast("Lectura apagada.") } else startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            root.postDelayed({ show("home") }, 600)
+        }
 
         h2("Últimos pedidos")
         val list = Store.ultimosPedidos(this, 3)
@@ -778,318 +811,89 @@ class MainActivity : Activity() {
             val ts = o.getLong("ts")
             r.setOnClickListener { Store.setTomado(this, ts, !acc); toast(if (acc) "Marcado como no tomado." else "Marcado como tomado."); show("home") }
         }
-        if (list.isNotEmpty()) nota("Tocá un pedido para corregir si lo tomaste o no.")
+        if (list.isNotEmpty()) nota("Tocá un pedido para corregir si lo tomaste o no (así aprende tus zonas).")
     }
 
     // ---------- tu vara ----------
-    private lateinit var regla: LinearLayout
-    private lateinit var ejemplo: LinearLayout
-    private var ejZona = false
-
     private fun vara() {
         back()
         h1("Tu vara")
-        h2("1. ¿Cuánto querés ganar?")
-        fun meta(label: String, keyUse: String, keyVal: String, def: String, defUse: Boolean) {
-            val r = row()
-            val cb = CheckBox(this)
-            cb.isChecked = Store.getB(this, keyUse, defUse)
-            cb.setOnCheckedChangeListener { _, on -> Store.setB(this, keyUse, on); refrescarVara() }
-            r.addView(cb)
-            val l = TextView(this)
-            l.text = label
-            l.textSize = 16f
-            r.addView(l, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val e = EditText(this)
-            e.inputType = InputType.TYPE_CLASS_NUMBER
-            e.textSize = 18f
-            e.gravity = Gravity.END
-            e.setText(Store.getS(this, keyVal, def))
-            watch(e) { Store.setS(this, keyVal, it); refrescarVara() }
-            r.addView(e, LinearLayout.LayoutParams(dp(130), ViewGroup.LayoutParams.WRAP_CONTENT))
+        p("Un pedido conviene si lo que te deja limpio por hora (descontando el combustible de la planilla) es al menos lo que ganás en promedio a esa hora, contando la espera entre viajes.")
+        nota("Ese promedio sale de tu planilla y se actualiza solo con cada jornada que cargás en pasito a pasito. Rechazar un pedido que lo supera te hace perder plata en promedio, porque el que viene rinde, en promedio, eso.")
+        if (Plan.tiene(this)) {
+            val hh = Evaluator.horaAhora()
+            p("Ahora (" + hh + " a " + (hh + 1) + " h) la vara de la planilla es " + Fmt.money(Plan.varaHora(this, hh)) + " neto por hora.")
         }
-        meta("Por hora (\$)", "use_h", "obj_h", "15000", true)
-        meta("Por km (\$)", "use_km", "obj_km", "1000", Store.getD(this, "obj_km", 1000.0) > 0)
-        nota("Si tildás los dos, cuentan mitad y mitad. Destildado no cuenta.")
 
-        h2("2. ¿Qué tan exigente sos?")
+        h2("¿Qué tan exigente?")
         opciones(listOf(Pair("Relajado", "0"), Pair("Normal", "1"), Pair("Exigente", "2")), Store.getS(this, "exig", "1")) {
-            Store.setS(this, "exig", it); refrescarVara()
+            Store.setS(this, "exig", it)
         }
-        regla = LinearLayout(this)
-        regla.orientation = LinearLayout.VERTICAL
-        root.addView(regla)
+        nota("Relajado baja la vara un 10%; Exigente la sube un 15%. Normal usa la de la planilla tal cual.")
 
-        h2("3. Zonas")
+        h2("Colores")
+        p("Rojo: menos del 85% de la vara · Amarillo: justo · Verde: desde la vara · ★ desde 30% arriba · ★★ desde 60% arriba.")
+
+        h2("Zonas")
         p("Zona de destino (aprende sola: tus zonas, la demanda y los verdes que dejás pasar)")
         opciones(listOf(Pair("No influye", "0"), Pair("Influye", "1")), if (Store.getB(this, "zona_dest", true)) "1" else "0") {
-            Store.setB(this, "zona_dest", it == "1"); refrescarVara()
+            Store.setB(this, "zona_dest", it == "1")
         }
         p("Zona peligrosa (barrios populares de Ciudad y Provincia, o cuando DiDi marca zona de riesgo)")
         opciones(listOf(Pair("No influye", "0"), Pair("Resta 15%", "15"), Pair("Resta 35%", "35")), Store.getS(this, "zp", "15")) {
-            Store.setS(this, "zp", it); refrescarVara()
+            Store.setS(this, "zp", it)
         }
         nota("Resta más si además es de noche (21 a 6 h), en efectivo o con pasajero nuevo.")
 
-        h2("Así se vería un viaje de ejemplo")
-        val sw = Switch(this)
-        sw.text = "Destino en zona peligrosa"
-        sw.textSize = 15f
-        sw.isChecked = ejZona
-        sw.setOnCheckedChangeListener { _, on -> ejZona = on; refrescarVara() }
-        root.addView(sw)
-        ejemplo = LinearLayout(this)
-        ejemplo.orientation = LinearLayout.VERTICAL
-        root.addView(ejemplo)
-        nota("\$9.900 · 8,4 km · 32 min, contando ir a buscarlo")
-        refrescarVara()
-    }
-
-    private fun refrescarVara() {
-        if (!::regla.isInitialized || screen != "vara") return
-        regla.removeAllViews()
-        val x = Evaluator.exig(this)
-        val useH = Evaluator.useH(this)
-        val useK = Evaluator.useK(this)
-        val base = if (useH) Store.getD(this, "obj_h", 15000.0) else if (useK) Store.getD(this, "obj_km", 1000.0) else 0.0
-        val band = LinearLayout(this)
-        band.orientation = LinearLayout.HORIZONTAL
-        for (i in 0..4) {
-            val v = View(this)
-            v.background = round(Evaluator.NIVEL_BG[i], 4)
-            val lp = LinearLayout.LayoutParams(0, dp(14), 1f)
-            lp.setMargins(dp(1), dp(8), dp(1), 0)
-            band.addView(v, lp)
-        }
-        regla.addView(band)
-        if (base > 0) {
-            val marks = LinearLayout(this)
-            marks.orientation = LinearLayout.HORIZONTAL
-            val vals = arrayOf("", Fmt.money(base * Evaluator.EX_A[x]), Fmt.money(base), Fmt.money(base * (1 + Evaluator.EX_M[x])), Fmt.money(base * (1 + Evaluator.EX_E[x])))
-            for (s in vals) {
-                val t = TextView(this)
-                t.text = s
-                t.textSize = 12f
-                marks.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            }
-            regla.addView(marks)
-            tv(regla, "Dónde empieza cada color, en pesos " + (if (useH) "por hora" else "por km") + ": amarillo, verde, muy bueno y excelente.", 12f, false).alpha = 0.7f
-        } else {
-            tv(regla, "Tildá al menos una meta.", 13f, false)
-        }
-        ejemplo.removeAllViews()
-        val pe = Pedido(9900.0, null, 3, 0.3, 29, 8.1, null, if (ejZona) "Ejemplo" else null, null, null)
-        val r = if (ejZona) Riesgo(false, null, "un barrio popular", false, false) else Riesgo(false, null, null, false, false)
-        val e = Evaluator.eval(this, pe, r)
-        val box = LinearLayout(this)
-        box.orientation = LinearLayout.VERTICAL
-        box.setPadding(dp(16), dp(12), dp(16), dp(12))
-        box.background = round(e.color, 16)
-        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        lp.setMargins(0, dp(6), 0, dp(4))
-        box.layoutParams = lp
-        val top = LinearLayout(this)
-        top.orientation = LinearLayout.HORIZONTAL
-        top.gravity = Gravity.CENTER_VERTICAL
-        val t1 = TextView(this)
-        t1.text = e.label + " · \$9.900"
-        t1.textSize = 17f
-        t1.setTypeface(null, Typeface.BOLD)
-        t1.setTextColor(e.textColor)
-        top.addView(t1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val t2 = TextView(this)
-        t2.text = Fmt.pct(e.pct)
-        t2.textSize = 28f
-        t2.setTypeface(null, Typeface.BOLD)
-        t2.setTextColor(e.textColor)
-        top.addView(t2)
-        box.addView(top)
-        val t3 = TextView(this)
-        t3.text = Fmt.money(e.perHour) + " por hora · " + Fmt.money(e.perKm) + " por km" + (if (e.riesgo.isNotEmpty()) "\n" + e.riesgo else "")
-        t3.textSize = 13f
-        t3.setTextColor(e.textColor)
-        box.addView(t3)
-        ejemplo.addView(box)
-    }
-
-    // ---------- jornada ----------
-    private fun jornada() {
-        back()
-        h1("Jornada de hoy")
-        p("Cargá el kilometraje y cuánto combustible tenés al empezar y al terminar. Con eso la app aprende sola el consumo.")
-        fun estado(w: String): String {
-            val r = Store.tableroHoy(this, w) ?: return "Tocá para cargar"
-            var s = if (r.has("km")) Fmt.int(r.getLong("km")) + " km" else "sin km"
-            if (r.has("n16")) s += " · " + octavos(r.getInt("n16").toDouble())
-            return s + " · " + Store.hora(r.getLong("ts"))
-        }
-        val r = row()
-        r.setPadding(0, dp(8), 0, 0)
-        tile(r, "🌅", "Al empezar", estado("ini"), AZUL) { dialogoTablero(false, null) }
-        tile(r, "🌙", "Al terminar", estado("fin"), if (Store.tableroHoy(this, "ini") != null) AZUL else GRIS) { dialogoTablero(true, null) }
-        val km = Store.kmHoy(this)
-        if (km != null) metric(row(), "Hiciste hoy", Fmt.int(km) + " km")
-    }
-
-    private fun dialogoTablero(fin: Boolean, kmFoto: Long?) {
-        val box = LinearLayout(this)
-        box.orientation = LinearLayout.VERTICAL
-        box.setPadding(dp(22), dp(8), dp(22), 0)
-        val ultimo = Store.ultimoKm(this)
-        val e = EditText(this)
-        e.inputType = InputType.TYPE_CLASS_NUMBER
-        e.textSize = 22f
-        e.hint = "Kilometraje"
-        var cb: CheckBox? = null
-        if (!fin && ultimo != null && kmFoto == null) {
-            val c = CheckBox(this)
-            c.text = "Igual que el último cierre (" + Fmt.int(ultimo) + " km)"
-            c.textSize = 15f
-            c.isChecked = true
-            e.setText(ultimo.toString())
-            e.isEnabled = false
-            c.setOnCheckedChangeListener { _, on -> e.isEnabled = !on; if (on) e.setText(ultimo.toString()) }
-            box.addView(c)
-            cb = c
-        } else if (kmFoto != null) {
-            e.setText(kmFoto.toString())
-        }
-        box.addView(e)
-        val tN = TextView(this)
-        tN.textSize = 15f
-        tN.setPadding(0, dp(14), 0, 0)
-        box.addView(tN)
-        val med = Medidor(this)
-        val est = Store.tanque(this).n16
-        med.onCambio = { n -> tN.text = "Combustible ahora: " + octavos(n.toDouble()) }
-        med.nivel = if (est != null) Math.round(est).toInt() else (Store.ultimoN16(this) ?: 8)
-        box.addView(med)
-        val foto = Button(this)
-        foto.text = "Leer el kilometraje con foto (opcional)"
-        foto.isAllCaps = false
-        box.addView(foto)
-        val dlg = AlertDialog.Builder(this)
-            .setTitle(if (fin) "Al terminar" else "Al empezar")
-            .setView(box)
-            .setPositiveButton("Guardar") { _, _ ->
-                val km = e.text.toString().trim().toLongOrNull()
-                Store.setTablero(this, Store.today(), if (fin) "fin" else "ini", km, med.nivel)
-                show(screen)
-                toast("Guardado.")
-            }
-            .setNegativeButton("Cancelar", null)
-            .create()
-        foto.setOnClickListener { dlg.dismiss(); fotoTablero(fin) }
-        dlg.show()
-        if (cb == null && kmFoto == null && fin && ultimo != null) e.hint = "Último: " + Fmt.int(ultimo)
-    }
-
-    // ---------- combustible ----------
-    private fun comb() {
-        back()
-        h1("Combustible")
-        val a = Store.aprendizaje(this)
-        val box = card(AMBAR)
-        val kml = a.kml
-        tv(box, when (a.tipo) { "real" -> "Consumo real (aprendido)"; "aproximado" -> "Consumo aproximado"; "manual" -> "Consumo cargado a mano"; else -> "Consumo" }, 13f, false, AMBAR[2], 0)
-        tv(box, if (kml != null) Fmt.num(kml, 1) + " km por litro" else "Aprendiendo", 24f, true, AMBAR[1], 2)
-        val ck = Store.costoKm(this)
-        tv(box, if (ck != null) Fmt.money(ck) + " de combustible por km" else "Cargá inicio y fin de jornada unos días, y cada carga, y lo calculo solo.", 13f, false, AMBAR[2], 2)
-        val cap = a.cap
-        if (cap != null) tv(box, "Tanque: unos " + Fmt.num(cap, 0) + " litros (aprendido)", 13f, false, AMBAR[2], 2)
-
-        val tq = Store.tanque(this)
-        val n16 = tq.n16
-        if (n16 != null) {
-            h2("Ahora")
-            val med = Medidor(this)
-            med.nivel = Math.round(n16).toInt()
-            med.isEnabled = false
-            med.setOnTouchListener { _, _ -> true }
-            root.addView(med)
-            val aut = tq.autonomiaKm
-            p("Estimado: " + octavos(n16) + (if (aut != null) " · alcanza para unos " + Fmt.num(aut, 0) + " km" else "") +
-                (if (tq.viajes != null) ", unos " + tq.viajes + " viajes como los de hoy" else "") + (if (tq.aprox) " (aproximado)" else ""))
-            if (n16 < 4) p("⚠ Te queda menos de ¼: conviene cargar donde te quede cómodo.")
-            nota("Se corrige solo cuando cargás el inicio de la jornada.")
-        }
-
-        h2("Nueva carga")
-        p("Poné dos de los tres datos y calculo el tercero.")
-        val eImp = numEdit("Importe pagado (\$)")
-        val eLit = numEdit("Litros cargados")
-        val ePre = numEdit("Precio por litro (\$)")
-        btn("Guardar carga") { guardarCarga(eImp, eLit, ePre) }
-        p(Store.cargasResumen(this))
-    }
-
-    // ---------- informe ----------
-    private fun informe() {
-        back()
-        h1("Informe")
-        val dias = Store.informe(this, 7)
-        val com = Store.comisionTasa(this)
-        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val dn = arrayOf("Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb")
-        val etiquetas = Array(dias.size) { i ->
-            val d = try { sdf.parse(dias[i].fecha) } catch (e: Exception) { null }
-            if (d == null) "" else { val cal = java.util.Calendar.getInstance(); cal.time = d; dn[cal.get(java.util.Calendar.DAY_OF_WEEK) - 1] }
-        }
-        h2("Limpio por día (últimos 7)")
-        root.addView(Barras(this, DoubleArray(dias.size) { dias[it].limpio }, etiquetas))
-        var hs = 0.0; var limpio = 0.0; var cobrado = 0.0; var comb = 0.0; var comi = 0.0; var vj = 0
-        for (d in dias) { hs += d.horas; limpio += d.limpio; cobrado += d.cobrado; comb += d.combustible ?: 0.0; comi += d.comision; vj += d.viajes }
-        val box = card(VIOLETA)
-        tv(box, "Últimos 7 días", 13f, false, VIOLETA[2], 0)
-        tv(box, if (hs >= 0.5) Fmt.money(limpio / hs) + " limpio por hora" else Fmt.money(limpio) + " limpio", 24f, true, VIOLETA[1], 2)
-        tv(box, vj.toString() + " viajes · " + Fmt.num(hs, 1) + " h conectado\nCobrado " + Fmt.money(cobrado) + " · comisión " + Fmt.money(comi) + " · combustible " + Fmt.money(comb), 13f, false, VIOLETA[2], 4)
-        for (i in dias.indices.reversed()) {
-            val d = dias[i]
-            if (d.viajes == 0 && d.horas < 0.1) continue
-            p(etiquetas[i] + " " + d.fecha.substring(8) + ": " + Fmt.num(d.horas, 1) + " h · " + d.viajes + " viajes · limpio " + Fmt.money(d.limpio) +
-                (if (d.horas >= 0.5) " (" + Fmt.money(d.limpio / d.horas) + " por hora)" else ""))
-        }
-        nota("Cuenta los viajes que la app detectó como tomados (los podés corregir en el inicio) y el tiempo con DiDi abierto en pantalla.")
-
-        h2("Comisión de DiDi")
-        p((if (com.second) "Tu comisión real: " else "Comisión estimada (todavía sin datos tuyos): ") + Fmt.num(com.first * 100, 0) + "%")
-        val ep = numEdit("Ganancias de la semana pasada que muestra DiDi (\$)")
-        btn("Guardar") {
-            val v = num(ep)
-            if (v == null || v <= 0) toast("Poné el monto.") else { Store.guardarPagoSemana(this, v); toast("Guardado."); show("informe") }
-        }
-        nota("Con ese número la app compara lo que te pagó DiDi con lo que sumaron tus viajes y saca tu comisión de verdad.")
-
-        h2("Mejores horarios")
-        val fr = Store.franjas(this)
-        if (fr.isEmpty()) p("Todavía faltan datos: necesito al menos 5 pedidos en una franja.")
-        for (f in fr.take(4)) {
-            p(f.desde.toString() + " a " + (f.desde + 3) + " h: pagan " + Fmt.money(f.porHora) + " por hora en promedio" +
-                (if (f.pedidosPorHora != null) " · " + Fmt.num(f.pedidosPorHora, 1) + " pedidos por hora conectado" else "") + " (" + f.pedidos + " pedidos)")
-        }
+        h2("Estadística en la burbuja")
+        p("Con los pedidos que va viendo, la app te dice qué tan bueno es cada uno comparado con los que entran a esa misma hora, y cada cuántos minutos entra, en promedio, uno mejor. Arranca cuando junta 15 pedidos de esa hora.")
     }
 
     // ---------- configuración ----------
     private fun conf() {
         back()
         h1("Configuración")
+
+        h2("Planilla Presupuesto 2027")
+        p("La app lee la pestaña \"Al volante\" cada vez que la abrís. No escribe nada en la planilla.")
+        p("Link de la pestaña publicada:")
+        val e = EditText(this)
+        e.textSize = 14f
+        e.hint = "https://docs.google.com/spreadsheets/d/e/…"
+        e.setText(Store.getS(this, "plan_url", ""))
+        watch(e) { Store.setS(this, "plan_url", it.trim()) }
+        root.addView(e)
+        if (Store.getS(this, "plan_url", "").isEmpty() && Plan.url(this).isNotEmpty()) nota("Vacío: usa el link que viene con la app.")
+        btn("Leer la planilla ahora") { leerPlanilla(true) }
+        if (Plan.tiene(this)) nota("Última lectura: " + fechaHora(Plan.leidoTs(this)) + " · calculada en la planilla: " + Plan.texto(this, "fecha"))
+
         h2("Lectura de DiDi")
         p(if (isServiceOn()) "Activa. Cuando entre un pedido aparece el semáforo arriba de la pantalla." else "Apagada. Activala para ver el semáforo.")
         if (Build.VERSION.SDK_INT < 30) p("⚠ Tu Android es anterior a la versión 11: no permite leer la tarjeta con foto, y DiDi no deja leerla como texto.")
-        btn("Activar lectura de DiDi") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        btn("Activar o desactivar la lectura") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         btn("Probar el semáforo") {
             val s = DidiReaderService.instance
             if (s == null) toast("Primero activá la lectura de DiDi.") else { s.test(); toast("Mirá arriba de la pantalla.") }
         }
+        sw("Leer la tarjeta con foto cuando DiDi no deja leer el texto", "ocr", true)
+        field("Altura de la burbuja desde arriba", "overlay_y", "70", false)
+
+        h2("Seguridad (para que no moleste al banco)")
+        p("• La app solo mira DiDi: en cuanto lo reconoce, deja de recibir lo que pasa en las demás apps.")
+        p("• Se apaga sola si DiDi no aparece en pantalla durante:")
+        opciones(listOf(Pair("30 min", "30"), Pair("1 hora", "60"), Pair("2 horas", "120"), Pair("Nunca", "0")), Store.getS(this, "auto_off", "60")) {
+            Store.setS(this, "auto_off", it)
+        }
+        p("• Antes de abrir el banco o Naranja X, tocá \"Apagar la lectura ahora\" en el inicio.")
+        p("• Para prenderla rápido al empezar: en Ajustes > Accesibilidad > Al volante, activá el \"Acceso directo\" con las teclas de volumen. Después alcanza con mantener las dos teclas de volumen 3 segundos.")
+        nota("Los bancos desconfían de cualquier app con Accesibilidad que no viene de Play Store. Con la lectura apagada, el banco no la ve activa.")
         btn("Que Samsung no la apague (batería sin restricciones)") {
             try {
                 startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + packageName)))
-            } catch (e: Exception) {
+            } catch (ex: Exception) {
                 try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (e2: Exception) { toast("No pude abrir el ajuste de batería.") }
             }
         }
-        sw("Leer la tarjeta con foto cuando DiDi no deja leer el texto", "ocr", true)
-        field("Altura de la burbuja desde arriba", "overlay_y", "70", false)
 
         h2("Permisos")
         p("Si Android no te deja activar la lectura: tocá \"Abrir info de la app\", los tres puntitos de arriba y \"Permitir ajustes restringidos\".")
@@ -1100,7 +904,7 @@ class MainActivity : Activity() {
         h2("Zonas")
         val nz = Zonas.cantidad()
         p(if (nz > 0) "Zonas peligrosas cargadas: " + nz + " polígonos oficiales de barrios populares." else if (nz == 0) "No hay polígonos de zonas peligrosas en esta versión." else "Cargando zonas peligrosas…")
-        p("Para enseñarle tus zonas: prendé \"Modo aprender\", abrí el historial de viajes en DiDi y bajá despacio. Apagalo cuando termines.")
+        p("Para enseñarle tus zonas: prendé \"Modo aprender\", abrí el historial de viajes en DiDi y bajá despacio. Apagalo cuando termines. También podés leer capturas del historial.")
         sw("Modo aprender", "aprender", false)
         btn("Leer capturas del historial") {
             val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -1121,51 +925,9 @@ class MainActivity : Activity() {
     }
 
     // ---------- acciones ----------
-    private fun guardarCarga(eImp: EditText, eLit: EditText, ePre: EditText) {
-        var imp = num(eImp)
-        var lit = eLit.text.toString().replace(",", ".").trim().toDoubleOrNull()
-        var pre = num(ePre)
-        if (imp == null && lit != null && pre != null) imp = lit * pre
-        if (lit == null && imp != null && pre != null && pre > 0) lit = imp / pre
-        if (pre == null && imp != null && lit != null && lit > 0) pre = imp / lit
-        if (imp == null || lit == null || pre == null || imp <= 0 || lit <= 0) { toast("Completá dos de los tres datos."); return }
-        Store.addCarga(this, imp, lit, pre)
-        toast("Carga guardada: " + Fmt.num(lit, 1) + " litros a " + Fmt.money(pre) + " el litro.")
-        show("comb")
-    }
-
-    private fun fotoTablero(fin: Boolean) {
-        camFin = fin
-        try {
-            val v = ContentValues()
-            v.put(MediaStore.Images.Media.DISPLAY_NAME, "tablero_" + System.currentTimeMillis() + ".jpg")
-            v.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/AlVolante")
-            val u = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)
-            camUri = u
-            val i = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
-            i.putExtra(MediaStore.EXTRA_OUTPUT, u)
-            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            startActivityForResult(i, 1)
-        } catch (e: Exception) {
-            toast("No pude abrir la cámara.")
-        }
-    }
-
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         super.onActivityResult(req, res, data)
-        if (req == 1) {
-            val u = camUri ?: return
-            if (res != RESULT_OK) return
-            toast("Leyendo el tablero…")
-            val fin = camFin
-            Ocr.read(this, u) { txt ->
-                val km = Ocr.odometer(txt ?: "", Store.ultimoKm(this))
-                if (km == null) toast("No pude leer el kilometraje. Escribilo a mano.")
-                dialogoTablero(fin, km)
-            }
-        }
         if (req == 3 && res == RESULT_OK && data != null) {
             val uris = ArrayList<Uri>()
             val cd = data.clipData
@@ -1196,6 +958,7 @@ class MainActivity : Activity() {
         val pk = synchronized(DidiReaderService.seenPkgs) { DidiReaderService.seenPkgs.joinToString("\n") }
         val ll = DidiReaderService.lastLines
         val txt = "Versión " + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }) +
+            "\nDiDi reconocido como: " + Store.getS(this, "didi_pkg", "(todavía no)") +
             "\n\nApps que vi:\n" + (if (pk.isEmpty()) "(ninguna todavía)" else pk) +
             "\n\nÚltimo texto leído de DiDi:\n" + (if (ll.isEmpty()) "(nada todavía)" else ll.joinToString("\n")) +
             "\n\nÚltimas pantallas de DiDi con minutos:\n" + Store.snapsTexto(this)
@@ -1247,8 +1010,10 @@ data class Pedido(
 data class Riesgo(val pendiente: Boolean, val origen: String?, val destino: String?, val cerca: Boolean, val sinUbicar: Boolean)
 
 data class Eval(
-    val perKm: Double,
-    val perHour: Double,
+    val neto: Double,
+    val netoHora: Double,
+    val vara: Double,
+    val comb: Double,
     val score: Double,
     val pct: Int,
     val level: Int,
@@ -1258,7 +1023,7 @@ data class Eval(
     val zona: String,
     val extras: String,
     val riesgo: String,
-    val fuel: Double?
+    val estadistica: String
 )
 
 object Fmt {
@@ -1400,6 +1165,16 @@ object Parser {
     }
 }
 
+
+/**
+ * Cómo se decide si un pedido conviene.
+ *
+ * Regla de la estadística (problema de "aceptar o esperar"): un pedido conviene si lo que deja
+ * limpio por cada minuto que te ocupa (buscarlo + viaje) es al menos lo que ganás en promedio
+ * por minuto a esa hora, contando la espera entre viaje y viaje. Rechazar un pedido que supera
+ * ese promedio te hace perder plata en promedio, porque el que viene después rinde, en promedio, eso.
+ * Ese promedio por hora (la "vara") sale de la planilla Presupuesto 2027, pestaña "Al volante".
+ */
 object Evaluator {
     val NIVEL_BG = intArrayOf(
         Color.rgb(0xA3, 0x2D, 0x2D),
@@ -1424,40 +1199,37 @@ object Evaluator {
     )
     val NIVEL_TXT = arrayOf("No conviene", "Justo", "Conviene", "★ Muy bueno", "★★ Excelente")
 
-    // Relajado, Normal, Exigente: amarillo desde, muy bueno desde, excelente desde
-    val EX_A = doubleArrayOf(0.80, 0.85, 0.90)
-    val EX_M = doubleArrayOf(0.30, 0.25, 0.20)
-    val EX_E = doubleArrayOf(0.60, 0.50, 0.40)
+    /** Relajado, Normal, Exigente: cuánto se corre la vara de la planilla. */
+    val EXIG = doubleArrayOf(0.90, 1.0, 1.15)
+    val EXIG_TXT = arrayOf("Relajado", "Normal", "Exigente")
 
     fun exig(c: Context): Int = Store.getS(c, "exig", "1").toIntOrNull()?.coerceIn(0, 2) ?: 1
-    fun useH(c: Context): Boolean = Store.getB(c, "use_h", true) && Store.getD(c, "obj_h", 15000.0) > 0
-    fun useK(c: Context): Boolean = Store.getB(c, "use_km", Store.getD(c, "obj_km", 1000.0) > 0) && Store.getD(c, "obj_km", 1000.0) > 0
 
-    fun nivel(c: Context, score: Double): Int {
-        val x = exig(c)
-        return when {
-            score >= 1.0 + EX_E[x] -> 4
-            score >= 1.0 + EX_M[x] -> 3
-            score >= 1.0 -> 2
-            score >= EX_A[x] -> 1
-            else -> 0
-        }
+    fun nivel(score: Double): Int = when {
+        score >= 1.6 -> 4
+        score >= 1.3 -> 3
+        score >= 1.0 -> 2
+        score >= 0.85 -> 1
+        else -> 0
     }
+
+    fun horaAhora(): Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
 
     fun nocheAhora(): Boolean {
-        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val h = horaAhora()
         return h >= 21 || h < 6
     }
+
+    fun varaAhora(c: Context): Double = Plan.varaHora(c, horaAhora()) * EXIG[exig(c)]
 
     fun eval(c: Context, p: Pedido, r: Riesgo?): Eval {
         val km = (p.pKm + p.tKm).coerceAtLeast(0.1)
         val min = (p.pMin + p.tMin).coerceAtLeast(1)
-        val perKm = p.price / km
-        val perHour = p.price / (min / 60.0)
-        val rs = ArrayList<Double>()
-        if (useH(c)) rs.add(perHour / Store.getD(c, "obj_h", 15000.0))
-        if (useK(c)) rs.add(perKm / Store.getD(c, "obj_km", 1000.0))
-        var score = if (rs.isEmpty()) 1.0 else rs.average()
+        val comb = Plan.costoKm(c) * km
+        val neto = p.price - comb
+        val netoHora = neto / (min / 60.0)
+        val vara = varaAhora(c)
+        var score = if (vara > 0) netoHora / vara else 1.0
 
         // zona de destino aprendida: habitual + demanda - no deseada
         var zona = if (p.dest != null) "Destino: " + p.dest else ""
@@ -1495,15 +1267,251 @@ object Evaluator {
             }
         }
 
-        val level = nivel(c, score)
+        val level = nivel(score)
         val pct = Math.round((score - 1.0) * 100).toInt()
         val ex2 = ArrayList<String>()
         if (p.mult != null) ex2.add("⚡" + p.mult + "x")
         if (p.rechazoLibre && level <= 1) ex2.add("Rechazo libre")
         if (p.pMin > 10 || (p.tKm > 0 && p.pKm > 0.4 * p.tKm)) ex2.add("Búsqueda lejana")
-        val ck = Store.costoKm(c)
-        return Eval(perKm, perHour, score, pct, level, NIVEL_BG[level], NIVEL_FG[level], NIVEL_TXT[level],
-            zona, ex2.joinToString(" · "), riesgoTxt, if (ck != null) ck * km else null)
+        return Eval(neto, netoHora, vara, comb, score, pct, level, NIVEL_BG[level], NIVEL_FG[level], NIVEL_TXT[level],
+            zona, ex2.joinToString(" · "), riesgoTxt, Stats.texto(c, netoHora))
+    }
+}
+
+/**
+ * Estadística con los pedidos que la app ya vio (no con lo cobrado, que la app no lee bien):
+ * - Percentil: qué tan bueno es este pedido comparado con los que entran a esta misma hora.
+ * - Espera esperada: si rechazás, cuánto tarda en promedio en entrar uno mejor
+ *   (cada pedido es mejor con probabilidad q, entonces se espera 1/q pedidos; distribución geométrica).
+ */
+object Stats {
+    private const val DIAS = 30
+    private const val MIN_N = 15
+
+    private fun horaDe(ts: Long): Int { val cal = Calendar.getInstance(); cal.timeInMillis = ts; return cal.get(Calendar.HOUR_OF_DAY) }
+
+    /** Neto por hora de un pedido guardado, con el costo por km de hoy. */
+    private fun netoHora(o: org.json.JSONObject, ck: Double): Double? {
+        val min = o.optDouble("min", 0.0)
+        val km = o.optDouble("km", 0.0)
+        val pr = o.optDouble("price", 0.0)
+        if (min < 1 || pr <= 0) return null
+        return (pr - ck * km) / (min / 60.0)
+    }
+
+    /** Pedidos de los últimos 30 días que entraron a esta hora (una hora antes o después). */
+    private fun parecidos(c: Context, ahora: Long): List<org.json.JSONObject> {
+        val h = horaDe(ahora)
+        val desde = ahora - DIAS * 86400000L
+        return Store.pedidos(c).filter {
+            val ts = it.optLong("ts")
+            ts in desde until ahora - 60000 && Math.abs(horaDe(ts) - h) <= 1
+        }
+    }
+
+    fun texto(c: Context, nh: Double): String {
+        val ahora = System.currentTimeMillis()
+        val ck = Plan.costoKm(c)
+        val lista = parecidos(c, ahora)
+        val vals = lista.mapNotNull { netoHora(it, ck) }
+        if (vals.size < MIN_N) return "Estadística: junto pedidos de esta hora (" + vals.size + " de " + MIN_N + ")"
+        // percentil con rango medio (los empates cuentan la mitad)
+        val menores = vals.count { it < nh }
+        val iguales = vals.count { it == nh }
+        val q = (menores + 0.5 * iguales) / vals.size
+        val pctl = Math.round(q * 100).toInt().coerceIn(0, 100)
+        var s = "Mejor que el " + pctl + "% de los pedidos de esta hora"
+        val gap = minutosEntrePedidos(lista)
+        val pMejor = 1.0 - q
+        if (gap != null && pMejor > 0.02) {
+            val espera = gap / pMejor
+            s += if (espera < 90) " · uno mejor entra cada ~" + Math.round(espera) + " min" else " · uno mejor tarda más de 1 h y media"
+        } else if (pMejor <= 0.02) {
+            s += " · casi no entran mejores"
+        }
+        return s
+    }
+
+    /** Mediana de minutos entre pedidos seguidos del mismo día (sin contar cortes de más de 40 min). */
+    private fun minutosEntrePedidos(l: List<org.json.JSONObject>): Double? {
+        val ts = l.map { it.optLong("ts") }.sorted()
+        val gaps = ArrayList<Double>()
+        for (i in 1 until ts.size) {
+            val g = (ts[i] - ts[i - 1]) / 60000.0
+            if (g in 0.3..40.0) gaps.add(g)
+        }
+        if (gaps.size < 10) return null
+        gaps.sort()
+        return gaps[gaps.size / 2]
+    }
+}
+EOF_ALVOLANTE
+mkdir -p "proj/app/src/main/java/com/pablo/alvolante"
+cat > 'proj/app/src/main/java/com/pablo/alvolante/Plan.kt' <<'EOF_ALVOLANTE'
+package com.pablo.alvolante
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Lo que la app lee de la planilla Presupuesto 2027 (pestaña "Al volante", publicada como CSV).
+ * La planilla manda: metas, costo de combustible por km y la vara de cada hora.
+ * La app solo lee; nunca escribe en la planilla.
+ */
+object Plan {
+    /** Link de la pestaña "Al volante" publicada en la web como CSV. Se puede cambiar en Configuración. */
+    const val URL_DEF = "__PLAN_URL__"
+
+    private val h = Handler(Looper.getMainLooper())
+    @Volatile private var cache: JSONObject? = null
+
+    fun url(c: Context): String {
+        val u = Store.getS(c, "plan_url", "").trim()
+        return if (u.isNotEmpty()) u else if (URL_DEF.startsWith("http")) URL_DEF else ""
+    }
+
+    private fun datos(c: Context): JSONObject {
+        cache?.let { return it }
+        val o = try { JSONObject(Store.getS(c, "plan_json", "{}")) } catch (e: Exception) { JSONObject() }
+        cache = o
+        return o
+    }
+
+    fun tiene(c: Context): Boolean = datos(c).has("meta_hoy")
+    fun num(c: Context, k: String, def: Double): Double {
+        val v = datos(c).optDouble(k, Double.NaN)
+        return if (v.isNaN()) def else v
+    }
+    fun texto(c: Context, k: String): String = datos(c).optString(k, "")
+    fun leidoTs(c: Context): Long = Store.getS(c, "plan_ts", "0").toLongOrNull() ?: 0L
+
+    fun costoKm(c: Context): Double = num(c, "costo_km", 300.0)
+    fun netoHoraPromedio(c: Context): Double = num(c, "neto_hora", 12000.0)
+    fun varaHora(c: Context, hora: Int): Double = num(c, "hora_" + hora, netoHoraPromedio(c))
+
+    /** Las horas que mejor pagan según la planilla (las que tienen dato propio primero). */
+    fun mejoresHoras(c: Context, n: Int): List<Pair<Int, Double>> {
+        val l = ArrayList<Pair<Int, Double>>()
+        for (hh in 6..22) { val v = num(c, "hora_" + hh, Double.NaN); if (!v.isNaN()) l.add(Pair(hh, v)) }
+        val prom = netoHoraPromedio(c)
+        return l.filter { it.second > prom }.sortedByDescending { it.second }.take(n)
+    }
+
+    /** Lee la planilla en segundo plano y avisa en el hilo principal: (ok, mensaje). */
+    fun actualizar(c: Context, cb: (Boolean, String) -> Unit) {
+        val u = url(c)
+        if (u.isEmpty()) { cb(false, "Falta el link de la planilla."); return }
+        val app = c.applicationContext
+        Thread {
+            var ok = false
+            var msg: String
+            try {
+                val txt = bajar(csvUrl(u))
+                val o = parse(txt)
+                if (o.has("meta_hoy")) {
+                    Store.setS(app, "plan_json", o.toString())
+                    Store.setS(app, "plan_ts", System.currentTimeMillis().toString())
+                    cache = o
+                    ok = true
+                    msg = "Planilla leída."
+                } else {
+                    msg = "El link no es la pestaña \"Al volante\"."
+                }
+            } catch (e: Exception) {
+                msg = "No pude leer la planilla (sin internet o link equivocado)."
+            }
+            val r = ok; val m = msg
+            h.post { cb(r, m) }
+        }.start()
+    }
+
+    /** Acepta el link de "Publicar en la web" en cualquier formato y pide el CSV. */
+    fun csvUrl(u: String): String {
+        var s = u.trim()
+        if (s.contains("/pubhtml")) s = s.replace("/pubhtml", "/pub")
+        if (s.contains("output=")) s = s.replace(Regex("output=[a-z]+"), "output=csv")
+        else s += (if (s.contains("?")) "&" else "?") + "output=csv"
+        return s
+    }
+
+    private fun bajar(u: String): String {
+        var url = u
+        for (i in 0..4) {
+            val con = URL(url).openConnection() as HttpURLConnection
+            con.connectTimeout = 10000
+            con.readTimeout = 10000
+            con.instanceFollowRedirects = false
+            con.setRequestProperty("User-Agent", "AlVolante")
+            val code = con.responseCode
+            if (code in 300..399) {
+                val loc = con.getHeaderField("Location") ?: throw Exception("sin destino")
+                if (!loc.startsWith("https://")) throw Exception("redirección insegura")
+                url = loc
+                con.disconnect()
+                continue
+            }
+            if (code != 200) throw Exception("HTTP " + code)
+            val t = con.inputStream.bufferedReader().use { it.readText() }
+            con.disconnect()
+            return t
+        }
+        throw Exception("demasiadas redirecciones")
+    }
+
+    private val clave = Regex("^[a-z][a-z0-9_]*$")
+
+    /** CSV de dos columnas útiles: clave, valor. Lo demás se ignora. */
+    fun parse(csv: String): JSONObject {
+        val o = JSONObject()
+        for (line in csv.split('\n')) {
+            val f = campos(line.trimEnd('\r'))
+            if (f.size < 2) continue
+            val k = f[0].trim()
+            if (!clave.matches(k)) continue
+            val raw = f[1].trim()
+            val n = numero(raw)
+            if (n != null) o.put(k, n) else if (raw.isNotEmpty()) o.put(k, raw)
+        }
+        return o
+    }
+
+    private fun numero(s: String): Double? {
+        var t = s.replace("$", "").replace(" ", "").replace(" ", "")
+        if (t.isEmpty()) return null
+        if (t.contains(",") && t.contains(".")) {
+            t = if (t.lastIndexOf(',') > t.lastIndexOf('.')) t.replace(".", "").replace(",", ".") else t.replace(",", "")
+        } else if (t.contains(",")) {
+            t = t.replace(",", ".")
+        }
+        return t.toDoubleOrNull()
+    }
+
+    private fun campos(l: String): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        var q = false
+        var i = 0
+        while (i < l.length) {
+            val ch = l[i]
+            if (q) {
+                if (ch == '"') {
+                    if (i + 1 < l.length && l[i + 1] == '"') { sb.append('"'); i++ } else q = false
+                } else sb.append(ch)
+            } else {
+                when (ch) {
+                    '"' -> q = true
+                    ',' -> { out.add(sb.toString()); sb.setLength(0) }
+                    else -> sb.append(ch)
+                }
+            }
+            i++
+        }
+        out.add(sb.toString())
+        return out
     }
 }
 EOF_ALVOLANTE
@@ -1521,17 +1529,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-internal class Punto(val ts: Long, val km: Long, val n16: Int?)
-
-class Aprendizaje(val kml: Double?, val cap: Double?, val tipo: String, val dias: Int)
-
-class Tanque(val n16: Double?, val litros: Double?, val autonomiaKm: Double?, val viajes: Int?, val aprox: Boolean)
-
-class Dia(val fecha: String, val horas: Double, val viajes: Int, val cobrado: Double, val km: Double,
-          val combustible: Double?, val comision: Double, val limpio: Double)
-
-class Franja(val desde: Int, val pedidos: Int, val porHora: Double, val pedidosPorHora: Double?)
-
+/** Lo que la app guarda en el teléfono: ajustes, pedidos vistos y zonas aprendidas. */
 object Store {
     private fun file(c: Context, n: String) = File(c.filesDir, n)
     private fun obj(c: Context, n: String): JSONObject = try { JSONObject(file(c, n).readText()) } catch (e: Exception) { JSONObject() }
@@ -1553,201 +1551,6 @@ object Store {
     private fun horaDe(ts: Long): Int { val cal = Calendar.getInstance(); cal.timeInMillis = ts; return cal.get(Calendar.HOUR_OF_DAY) }
     fun key(s: String): String = Normalizer.normalize(s.trim().lowercase(Locale.ROOT), Normalizer.Form.NFD)
         .replace(Regex("\\p{Mn}+"), "").replace(Regex("\\s+"), " ")
-
-    // ---------- tiempo conectado a DiDi ----------
-    private val onlineBuf = HashMap<String, Long>()
-    private var lastMark = 0L
-    private var lastFlush = 0L
-
-    @Synchronized fun marcarConectado(c: Context, now: Long) {
-        val dt = now - lastMark
-        lastMark = now
-        if (dt <= 0 || dt > 90000) return
-        val k = dia(now) + "|" + horaDe(now)
-        onlineBuf[k] = (onlineBuf[k] ?: 0L) + dt
-        if (now - lastFlush > 60000) flushOnline(c)
-    }
-
-    @Synchronized fun flushOnline(c: Context) {
-        lastFlush = System.currentTimeMillis()
-        if (onlineBuf.isEmpty()) return
-        val o = obj(c, "online.json")
-        for ((k, v) in onlineBuf) {
-            val d = k.substringBefore("|"); val hh = k.substringAfter("|")
-            val dd = o.optJSONObject(d) ?: JSONObject()
-            dd.put(hh, dd.optLong(hh, 0) + v / 1000)
-            o.put(d, dd)
-        }
-        onlineBuf.clear()
-        save(c, "online.json", o.toString())
-    }
-
-    fun horasConectado(c: Context, fecha: String): Double {
-        flushOnline(c)
-        val d = obj(c, "online.json").optJSONObject(fecha) ?: return 0.0
-        var s = 0L
-        for (k in d.keys()) s += d.optLong(k, 0)
-        return s / 3600.0
-    }
-
-    // ---------- combustible: cargas ----------
-    @Synchronized fun addCarga(c: Context, imp: Double, lit: Double, pre: Double) {
-        val a = arr(c, "cargas.json")
-        a.put(JSONObject().put("ts", System.currentTimeMillis()).put("imp", imp).put("lit", lit).put("pre", pre))
-        save(c, "cargas.json", a.toString())
-    }
-
-    fun cargasResumen(c: Context): String {
-        val a = arr(c, "cargas.json")
-        if (a.length() == 0) return "Todavía no cargaste combustible."
-        val sb = StringBuilder("Últimas cargas:")
-        val f = SimpleDateFormat("dd/MM HH:mm", Locale.US)
-        for (i in a.length() - 1 downTo maxOf(0, a.length() - 3)) {
-            val o = a.getJSONObject(i)
-            sb.append("\n").append(f.format(Date(o.getLong("ts")))).append(" · ")
-                .append(Fmt.num(o.getDouble("lit"), 1)).append(" litros · ")
-                .append(Fmt.money(o.getDouble("imp"))).append(" (")
-                .append(Fmt.money(o.getDouble("pre"))).append(" el litro)")
-        }
-        return sb.toString()
-    }
-
-    fun precioLitro(c: Context): Double? {
-        val a = arr(c, "cargas.json")
-        return if (a.length() > 0) a.getJSONObject(a.length() - 1).getDouble("pre") else null
-    }
-
-    private fun litrosEntre(c: Context, t1: Long, t2: Long): Double {
-        val a = arr(c, "cargas.json")
-        var l = 0.0
-        for (i in 0 until a.length()) { val o = a.getJSONObject(i); val ts = o.getLong("ts"); if (ts > t1 && ts <= t2) l += o.getDouble("lit") }
-        return l
-    }
-
-    // ---------- tablero ----------
-    private fun n16de(r: JSONObject): Int? = when {
-        r.has("n16") -> r.getInt("n16")
-        r.has("nivel") -> r.getInt("nivel") * 2
-        else -> null
-    }
-
-    @Synchronized fun setTablero(c: Context, date: String, which: String, km: Long?, n16: Int?) {
-        val o = obj(c, "tablero.json")
-        val d = o.optJSONObject(date) ?: JSONObject()
-        val r = JSONObject().put("ts", System.currentTimeMillis())
-        if (km != null) r.put("km", km)
-        if (n16 != null) r.put("n16", n16)
-        d.put(which, r)
-        o.put(date, d)
-        save(c, "tablero.json", o.toString())
-    }
-
-    fun tableroHoy(c: Context, which: String): JSONObject? = obj(c, "tablero.json").optJSONObject(today())?.optJSONObject(which)
-
-    private fun puntos(c: Context): List<Punto> {
-        val t = obj(c, "tablero.json")
-        val pts = ArrayList<Punto>()
-        for (k in t.keys()) {
-            val d = t.optJSONObject(k) ?: continue
-            for (w in listOf("ini", "fin")) {
-                val r = d.optJSONObject(w) ?: continue
-                if (r.has("km")) pts.add(Punto(r.getLong("ts"), r.getLong("km"), n16de(r)))
-            }
-        }
-        pts.sortBy { it.ts }
-        return pts
-    }
-
-    /** Último kilometraje cargado (para "igual que el cierre de ayer"). */
-    fun ultimoKm(c: Context): Long? = puntos(c).lastOrNull()?.km
-
-    fun ultimoN16(c: Context): Int? = puntos(c).lastOrNull { it.n16 != null }?.n16
-
-    fun tableroCorto(c: Context): String {
-        val ini = tableroHoy(c, "ini") ?: return "Sin cargar hoy"
-        val fin = tableroHoy(c, "fin") ?: return "Inicio " + hm(ini.getLong("ts")) + " · fin pendiente"
-        return hm(ini.getLong("ts")) + " a " + hm(fin.getLong("ts"))
-    }
-
-    fun kmHoy(c: Context): Long? {
-        val ini = tableroHoy(c, "ini") ?: return null
-        val fin = tableroHoy(c, "fin") ?: return null
-        if (!ini.has("km") || !fin.has("km")) return null
-        return fin.getLong("km") - ini.getLong("km")
-    }
-
-    // ---------- consumo que aprende solo ----------
-    fun aprendizaje(c: Context): Aprendizaje {
-        val pts = puntos(c)
-        var sxx = 0.0; var sxy = 0.0; var syy = 0.0; var sxl = 0.0; var syl = 0.0
-        var n = 0
-        for (i in 0 until pts.size - 1) {
-            val p1 = pts[i]; val p2 = pts[i + 1]
-            val dk = (p2.km - p1.km).toDouble()
-            if (dk <= 0 || dk > 2000) continue
-            val n1 = p1.n16 ?: continue
-            val n2 = p2.n16 ?: continue
-            val dn = (n2 - n1) / 16.0
-            val l = litrosEntre(c, p1.ts, p2.ts)
-            sxx += dk * dk; sxy += dk * dn; syy += dn * dn; sxl += dk * l; syl += dn * l
-            n++
-        }
-        if (n >= 3) {
-            val det = sxx * syy - sxy * sxy
-            if (Math.abs(det) > 1e-6) {
-                val a = (sxl * syy - syl * sxy) / det
-                val cap = (syl * sxx - sxl * sxy) / det
-                if (a > 1.0 / 30 && a < 1.0 / 4 && cap in 20.0..120.0) return Aprendizaje(1 / a, cap, "real", n)
-            }
-        }
-        if (pts.size >= 2) {
-            val span = (pts.last().km - pts.first().km).toDouble()
-            val l = litrosEntre(c, pts.first().ts, pts.last().ts)
-            if (span >= 300 && l >= 10) {
-                val kml = span / l
-                if (kml in 4.0..30.0) return Aprendizaje(kml, null, "aproximado", n)
-            }
-        }
-        val m = getD(c, "kml_manual", 0.0)
-        if (m > 0) return Aprendizaje(m, null, "manual", n)
-        return Aprendizaje(null, null, "aprendiendo", n)
-    }
-
-    fun costoKm(c: Context): Double? {
-        val a = aprendizaje(c)
-        val kml = a.kml ?: return null
-        val pre = precioLitro(c) ?: return null
-        return pre / kml
-    }
-
-    /** Estima cuánto combustible queda ahora y para cuántos km o viajes alcanza. */
-    fun tanque(c: Context): Tanque {
-        val a = aprendizaje(c)
-        val kml = a.kml ?: return Tanque(null, null, null, null, true)
-        val cap = a.cap ?: getD(c, "tanque", 0.0).let { if (it > 0) it else 45.0 }
-        val aprox = a.cap == null
-        val pt = puntos(c).lastOrNull { it.n16 != null } ?: return Tanque(null, null, null, null, aprox)
-        var lit = cap * (pt.n16 ?: 0) / 16.0 + litrosEntre(c, pt.ts, System.currentTimeMillis())
-        lit -= kmDesde(c, pt.ts) / kml
-        lit = lit.coerceIn(0.0, cap)
-        val aut = lit * kml
-        val avg = promedioKmViaje(c)
-        return Tanque(lit / cap * 16, lit, aut, if (avg > 0) (aut / avg).toInt() else null, aprox)
-    }
-
-    private fun kmPedido(o: JSONObject): Double = if (o.has("pk")) o.optDouble("pk", 0.0) + o.optDouble("tk", 0.0) else o.optDouble("km", 0.0)
-
-    private fun kmDesde(c: Context, t0: Long): Double {
-        var km = 0.0
-        for (o in pedidos(c)) if (o.optBoolean("acc") && o.getLong("ts") > t0) km += kmPedido(o) * 1.25
-        return km
-    }
-
-    private fun promedioKmViaje(c: Context): Double {
-        val l = pedidos(c).filter { it.optBoolean("acc") }.takeLast(20)
-        if (l.isEmpty()) return 8.0
-        return l.sumOf { kmPedido(it) } / l.size * 1.25
-    }
 
     // ---------- zonas aprendidas del historial ----------
     private fun bump(b: JSONObject, barrio: String) {
@@ -1918,7 +1721,7 @@ object Store {
                 .put("km", fin(p.pKm + p.tKm)).put("min", p.pMin + p.tMin)
                 .put("pk", fin(p.pKm)).put("tk", fin(p.tKm)).put("pm", p.pMin)
                 .put("o", p.origin ?: "").put("d", p.dest ?: "").put("v", e.label)
-                .put("pkm", fin(e.perKm)).put("ph", fin(e.perHour)).put("acc", false)
+                .put("nh", fin(e.netoHora)).put("acc", false)
                 .put("pct", e.pct).put("lv", e.level).put("ef", p.efectivo).put("ptp", p.ptp)
         )
         guardarPedidos(c, l)
@@ -1944,170 +1747,12 @@ object Store {
 
     fun ultimosPedidos(c: Context, n: Int): List<JSONObject> = pedidos(c).takeLast(n).reversed()
 
-    // ---------- informe ----------
-    private fun lunesDe(ts: Long): String {
-        val cal = Calendar.getInstance()
-        cal.timeInMillis = ts
-        cal.firstDayOfWeek = Calendar.MONDAY
-        cal.set(Calendar.DAY_OF_WEEK, Calendar.MONDAY)
-        return dfDia.format(cal.time)
-    }
-
-    /** Lo que DiDi dice que ganaste la semana pasada: sirve para sacar la comisión real. */
-    @Synchronized fun guardarPagoSemana(c: Context, monto: Double) {
-        val o = obj(c, "pagos.json")
-        o.put(lunesDe(System.currentTimeMillis() - 7L * 86400000), monto)
-        save(c, "pagos.json", o.toString())
-    }
-
-    fun comisionTasa(c: Context): Pair<Double, Boolean> {
-        val pg = obj(c, "pagos.json")
-        val tasas = ArrayList<Double>()
-        for (sem in pg.keys()) {
-            val monto = pg.optDouble(sem, 0.0)
-            val cobrado = pedidos(c).filter { it.optBoolean("acc") && lunesDe(it.getLong("ts")) == sem }.sumOf { it.optDouble("price", 0.0) }
-            if (cobrado > 0 && monto > 0) {
-                val t = 1 - monto / cobrado
-                if (t in 0.0..0.6) tasas.add(t)
-            }
-        }
-        return if (tasas.isEmpty()) Pair(0.25, false) else Pair(tasas.average(), true)
-    }
-
-    fun informe(c: Context, dias: Int): List<Dia> {
-        val out = ArrayList<Dia>()
-        val tasa = comisionTasa(c).first
-        val ck = costoKm(c)
-        val all = pedidos(c)
-        val tab = obj(c, "tablero.json")
-        for (i in dias - 1 downTo 0) {
-            val f = dia(System.currentTimeMillis() - i * 86400000L)
-            val tom = all.filter { it.optBoolean("acc") && dia(it.getLong("ts")) == f }
-            val cobrado = tom.sumOf { it.optDouble("price", 0.0) }
-            var km = tom.sumOf { kmPedido(it) } * 1.25
-            val d = tab.optJSONObject(f)
-            val ini = d?.optJSONObject("ini")
-            val fn = d?.optJSONObject("fin")
-            if (ini != null && fn != null && ini.has("km") && fn.has("km")) km = (fn.getLong("km") - ini.getLong("km")).toDouble()
-            val comb = if (ck != null) km * ck else null
-            val com = cobrado * tasa
-            out.add(Dia(f, horasConectado(c, f), tom.size, cobrado, km, comb, com, cobrado - com - (comb ?: 0.0)))
-        }
-        return out
-    }
-
-    /** Franjas de 3 horas: cuántos pedidos entran y cuánto pagan por hora en promedio. */
-    fun franjas(c: Context): List<Franja> {
-        val on = obj(c, "online.json")
-        val horas = DoubleArray(8)
-        for (d in on.keys()) { val dd = on.optJSONObject(d) ?: continue; for (hh in dd.keys()) { val h = hh.toIntOrNull() ?: continue; horas[h / 3] += dd.optLong(hh, 0) / 3600.0 } }
-        val n = IntArray(8)
-        val ph = DoubleArray(8)
-        for (o in pedidos(c)) { val b = horaDe(o.getLong("ts")) / 3; n[b]++; ph[b] += o.optDouble("ph", 0.0) }
-        val out = ArrayList<Franja>()
-        for (b in 0 until 8) if (n[b] >= 5) out.add(Franja(b * 3, n[b], ph[b] / n[b], if (horas[b] >= 1) n[b] / horas[b] else null))
-        return out.sortedByDescending { it.porHora }
-    }
-}
-EOF_ALVOLANTE
-mkdir -p "proj/app/src/main/java/com/pablo/alvolante"
-cat > 'proj/app/src/main/java/com/pablo/alvolante/Vistas.kt' <<'EOF_ALVOLANTE'
-package com.pablo.alvolante
-
-import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.RectF
-import android.view.MotionEvent
-import android.view.View
-
-/** Medidor de combustible de 16 posiciones: marcas grandes en ¼, chicas en octavos y saltito sin dibujar en el medio. */
-class Medidor(c: Context) : View(c) {
-    var nivel = 8
-        set(v) { field = v.coerceIn(0, 16); invalidate(); onCambio?.invoke(field) }
-    var onCambio: ((Int) -> Unit)? = null
-    private val d = resources.displayMetrics.density
-    private val pFondo = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val pRelleno = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val pMarca = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val pTexto = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    init {
-        pFondo.color = Color.argb(0x33, 0x88, 0x87, 0x80)
-        pMarca.color = Color.argb(0xAA, 0x44, 0x44, 0x41)
-        pTexto.color = Color.rgb(0x88, 0x87, 0x80)
-        pTexto.textSize = 13 * d
-        pTexto.textAlign = Paint.Align.CENTER
-        minimumHeight = (78 * d).toInt()
-    }
-
-    override fun onMeasure(w: Int, h: Int) {
-        setMeasuredDimension(MeasureSpec.getSize(w), (78 * d).toInt())
-    }
-
-    override fun onDraw(cv: Canvas) {
-        val pad = 14 * d
-        val w = width - 2 * pad
-        val top = 8 * d
-        val alto = 30 * d
-        val r = RectF(pad, top, pad + w, top + alto)
-        cv.drawRoundRect(r, alto / 2, alto / 2, pFondo)
-        pRelleno.color = when {
-            nivel <= 2 -> Color.rgb(0xE2, 0x4B, 0x4A)
-            nivel <= 4 -> Color.rgb(0xBA, 0x75, 0x17)
-            else -> Color.rgb(0x63, 0x99, 0x22)
-        }
-        if (nivel > 0) cv.drawRoundRect(RectF(pad, top, pad + w * nivel / 16f, top + alto), alto / 2, alto / 2, pRelleno)
-        val et = arrayOf("V", "¼", "½", "¾", "Ll")
-        for (i in 0..16) {
-            if (i % 2 == 1) continue
-            val x = pad + w * i / 16f
-            val grande = i % 4 == 0
-            pMarca.strokeWidth = (if (grande) 2.5f else 1.5f) * d
-            cv.drawLine(x, top + alto + 2 * d, x, top + alto + (if (grande) 12 else 7) * d, pMarca)
-            if (grande) cv.drawText(et[i / 4], x, top + alto + 27 * d, pTexto)
-        }
-    }
-
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        val pad = 14 * d
-        val w = width - 2 * pad
-        nivel = Math.round((e.x - pad) / w * 16)
-        parent?.requestDisallowInterceptTouchEvent(true)
-        return true
-    }
-}
-
-/** Barras simples para el informe. */
-class Barras(c: Context, private val valores: DoubleArray, private val etiquetas: Array<String>) : View(c) {
-    private val d = resources.displayMetrics.density
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val t = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    override fun onMeasure(w: Int, h: Int) {
-        setMeasuredDimension(MeasureSpec.getSize(w), (170 * d).toInt())
-    }
-
-    override fun onDraw(cv: Canvas) {
-        val n = valores.size
-        if (n == 0) return
-        val max = maxOf(1.0, valores.maxOrNull() ?: 1.0)
-        val abajo = height - 22 * d
-        val ancho = width.toFloat() / n
-        t.color = Color.rgb(0x88, 0x87, 0x80)
-        t.textSize = 12 * d
-        t.textAlign = Paint.Align.CENTER
-        for (i in 0 until n) {
-            val v = valores[i]
-            val alto = (abajo - 18 * d) * (maxOf(0.0, v) / max).toFloat()
-            p.color = if (v > 0) Color.rgb(0x3B, 0x6D, 0x11) else Color.rgb(0xE2, 0x4B, 0x4A)
-            val x0 = i * ancho + ancho * 0.18f
-            val x1 = (i + 1) * ancho - ancho * 0.18f
-            cv.drawRoundRect(RectF(x0, abajo - maxOf(alto, 2 * d), x1, abajo), 4 * d, 4 * d, p)
-            cv.drawText(etiquetas[i], (x0 + x1) / 2, height - 6 * d, t)
-            if (v != 0.0) cv.drawText(if (Math.abs(v) >= 1000) Fmt.num(v / 1000, 0) + "k" else Fmt.num(v, 0), (x0 + x1) / 2, abajo - alto - 4 * d, t)
-        }
+    /** Borra lo que dejaron versiones viejas (combustible, jornada, informe). */
+    fun limpiarViejo(c: Context) {
+        if (getB(c, "limpio_v2", false)) return
+        for (n in listOf("cargas.json", "tablero.json", "online.json", "pagos.json")) file(c, n).delete()
+        prefs(c).edit().remove("obj_h").remove("obj_km").remove("use_h").remove("use_km").remove("kml_manual").remove("tanque").apply()
+        setB(c, "limpio_v2", true)
     }
 }
 EOF_ALVOLANTE
@@ -2272,7 +1917,7 @@ cat > 'proj/app/src/main/res/values/strings.xml' <<'EOF_ALVOLANTE'
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="a11y_label">Al volante: semáforo de DiDi</string>
-    <string name="a11y_desc">Lee el precio, los minutos y los km de los pedidos de DiDi para mostrarte un semáforo arriba de la pantalla. Solo lee: no toca, no acepta ni rechaza nada.</string>
+    <string name="a11y_desc">Lee el precio, los minutos y los km de los pedidos de DiDi para mostrarte un semáforo arriba de la pantalla. Solo mira DiDi y solo lee: no toca, no acepta ni rechaza nada. Se apaga sola si no usás DiDi por un rato.</string>
 </resources>
 EOF_ALVOLANTE
 mkdir -p "proj/app/src/main/res/xml"
