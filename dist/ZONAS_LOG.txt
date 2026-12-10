@@ -1,10 +1,11 @@
 paquete https://data.buenosaires.gob.ar barrios-populares 9 recursos
 geojson https://cdn.buenosaires.gob.ar/datosabiertos/datasets/ministerio-de-desarrollo-humano-y-habitat/barrios-populares/barrios_populares_manzanas.geojson 468 features
 Ciudad: 506 poligonos
-falla package_show https://datos.gob.ar registro-nacional-de-barrios-populares <HTTPError 404: 'Not Found'>
-falla package_show https://datos.gob.ar habitat-registro-nacional-barrios-populares TimeoutError('The read operation timed out')
-encontrado por busqueda https://datos.gob.ar habitat-registro-nacional-barrios-populares
-geojson https://archivo.infraestructura.gob.ar/dataset/ssisu/20231205_info_publica.geojson 6467 features
-Provincia (RENABAP): 2346 poligonos
-Total: 2852 poligonos
-Tamano: 911419 bytes
+falla package_show https://datos.gob.ar registro-nacional-de-barrios-populares <HTTPError 500: 'Internal Server Error'>
+falla package_show https://datos.gob.ar habitat-registro-nacional-barrios-populares <HTTPError 502: 'Bad Gateway'>
+falla package_search https://datos.gob.ar TimeoutError('The read operation timed out')
+falla package_show https://datosabiertos.desarrollosocial.gob.ar registro-nacional-de-barrios-populares URLError(gaierror(-2, 'Name or service not known'))
+falla package_search https://datosabiertos.desarrollosocial.gob.ar URLError(gaierror(-2, 'Name or service not known'))
+RENABAP: no se pudo bajar
+Total: 506 poligonos
+Tamano: 162807 bytes
