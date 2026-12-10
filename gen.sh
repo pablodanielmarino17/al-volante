@@ -36,8 +36,8 @@ android {
         applicationId = "com.pablo.alvolante"
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.0"
+        versionCode = 8
+        versionName = "2.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     signingConfigs {
@@ -341,7 +341,7 @@ class DidiReaderService : AccessibilityService() {
     }
 
     private fun onOcrText(raw: List<String>) {
-        val own = listOf("neto por hora", "min en total", "Destino:", "Te quedan", "Rechazo libre", "Búsqueda lejana", "Zona peligrosa", "Zona: ", "Mejor que el", "Estadística:")
+        val own = listOf("neto por hora", "min en total", "Destino:", "Te quedan", "Rechazo libre", "Búsqueda lejana", "Zona peligrosa", "Zona: ", "Mejor que el", "Estadística:", "Llega al", "Chance de", "de cada 10", "Casi nunca entra")
         val lines = raw.map { it.trim() }.filter { l -> l.isNotEmpty() && own.none { l.contains(it) } }
         val now = System.currentTimeMillis()
         revisarEstado(lines, now)
@@ -766,10 +766,10 @@ class MainActivity : Activity() {
             if (sem > 0 && semN > 0) tv(box, "Semana: " + Fmt.money(semN) + " de " + Fmt.money(sem), 14f, false, VERDE[2], 2)
 
             val m = row()
-            metric(m, "Vara ahora (" + Evaluator.horaAhora() + " h)", Fmt.money(Evaluator.varaAhora(this)) + " /h")
+            metric(m, "Tu vara (neto por hora)", Fmt.money(Evaluator.varaAhora(this)))
             metric(m, "Combustible por km", Fmt.money(Plan.costoKm(this)))
             val mejores = Plan.mejoresHoras(this, 3)
-            if (mejores.isNotEmpty()) nota("Horas que mejor pagan: " + mejores.joinToString(", ") { it.first.toString() + " a " + (it.first + 1) + " h" })
+            if (mejores.isNotEmpty()) nota("Horas que mejor te vienen pagando: " + mejores.joinToString(", ") { it.first.toString() + " a " + (it.first + 1) + " h" } + " (solo informativo: la vara es la misma a toda hora)")
             nota("Planilla leída " + fechaHora(Plan.leidoTs(this)) + (if (leyendoPlan) " · actualizando…" else ""))
         }
 
@@ -818,11 +818,10 @@ class MainActivity : Activity() {
     private fun vara() {
         back()
         h1("Tu vara")
-        p("Un pedido conviene si lo que te deja limpio por hora (descontando el combustible de la planilla) es al menos lo que ganás en promedio a esa hora, contando la espera entre viajes.")
-        nota("Ese promedio sale de tu planilla y se actualiza solo con cada jornada que cargás en pasito a pasito. Rechazar un pedido que lo supera te hace perder plata en promedio, porque el que viene rinde, en promedio, eso.")
+        p("Un pedido conviene si lo que te deja limpio por hora (precio menos el combustible de sus km, por los minutos de buscarlo y del viaje) llega a tu vara.")
+        nota("La vara es tu neto por hora real: sale de las jornadas que cerrás cada día con pasito a pasito, y las más recientes pesan más. Es la misma a toda hora: si en un horario entran pedidos baratos, no se baja. La app te dice cuánto le falta al pedido y qué chance hay de que entre uno mejor pronto, y vos decidís si esperás.")
         if (Plan.tiene(this)) {
-            val hh = Evaluator.horaAhora()
-            p("Ahora (" + hh + " a " + (hh + 1) + " h) la vara de la planilla es " + Fmt.money(Plan.varaHora(this, hh)) + " neto por hora.")
+            p("Hoy tu vara es " + Fmt.money(Plan.vara(this)) + " neto por hora (con " + Plan.num(this, "vara_dias", 0.0).toInt() + " jornadas cerradas).")
         }
 
         h2("¿Qué tan exigente?")
@@ -846,7 +845,8 @@ class MainActivity : Activity() {
         nota("Resta más si además es de noche (21 a 6 h), en efectivo o con pasajero nuevo.")
 
         h2("Estadística en la burbuja")
-        p("Con los pedidos que va viendo, la app te dice qué tan bueno es cada uno comparado con los que entran a esa misma hora, y cada cuántos minutos entra, en promedio, uno mejor. Arranca cuando junta 15 pedidos de esa hora.")
+        p("Con los pedidos que va viendo, la app te dice: cuánto le falta al pedido para llegar a tu vara, qué tan bueno es comparado con los que entran a esa hora, y qué chance hay de que en los próximos 10 minutos entre uno mejor (o uno que llegue a tu vara).")
+        nota("Arranca con 6 pedidos. Si a esa hora todavía hay pocos, compara con los de todo el día. Mientras más usás la app, más fina se pone.")
     }
 
     // ---------- configuración ----------
@@ -1169,11 +1169,12 @@ object Parser {
 /**
  * Cómo se decide si un pedido conviene.
  *
- * Regla de la estadística (problema de "aceptar o esperar"): un pedido conviene si lo que deja
- * limpio por cada minuto que te ocupa (buscarlo + viaje) es al menos lo que ganás en promedio
- * por minuto a esa hora, contando la espera entre viaje y viaje. Rechazar un pedido que supera
- * ese promedio te hace perder plata en promedio, porque el que viene después rinde, en promedio, eso.
- * Ese promedio por hora (la "vara") sale de la planilla Presupuesto 2027, pestaña "Al volante".
+ * Un pedido conviene si lo que deja limpio por hora (precio menos el combustible de sus km,
+ * dividido por los minutos de buscarlo + viaje) llega a tu vara. La vara es una sola para todo el día:
+ * tu neto por hora real de las jornadas cerradas (las recientes pesan más), que sale de la planilla
+ * Presupuesto 2027, pestaña "Al volante". No se baja en las horas flojas: si a una hora entran
+ * pedidos baratos, la app no los pinta de verde por eso; te dice cuánto falta y qué chance hay de que
+ * entre uno mejor pronto, para que decidas si esperás.
  */
 object Evaluator {
     val NIVEL_BG = intArrayOf(
@@ -1220,7 +1221,7 @@ object Evaluator {
         return h >= 21 || h < 6
     }
 
-    fun varaAhora(c: Context): Double = Plan.varaHora(c, horaAhora()) * EXIG[exig(c)]
+    fun varaAhora(c: Context): Double = Plan.vara(c) * EXIG[exig(c)]
 
     fun eval(c: Context, p: Pedido, r: Riesgo?): Eval {
         val km = (p.pKm + p.tKm).coerceAtLeast(0.1)
@@ -1274,19 +1275,23 @@ object Evaluator {
         if (p.rechazoLibre && level <= 1) ex2.add("Rechazo libre")
         if (p.pMin > 10 || (p.tKm > 0 && p.pKm > 0.4 * p.tKm)) ex2.add("Búsqueda lejana")
         return Eval(neto, netoHora, vara, comb, score, pct, level, NIVEL_BG[level], NIVEL_FG[level], NIVEL_TXT[level],
-            zona, ex2.joinToString(" · "), riesgoTxt, Stats.texto(c, netoHora))
+            zona, ex2.joinToString(" · "), riesgoTxt, Stats.texto(c, netoHora, vara))
     }
 }
 
 /**
- * Estadística con los pedidos que la app ya vio (no con lo cobrado, que la app no lee bien):
- * - Percentil: qué tan bueno es este pedido comparado con los que entran a esta misma hora.
- * - Espera esperada: si rechazás, cuánto tarda en promedio en entrar uno mejor
- *   (cada pedido es mejor con probabilidad q, entonces se espera 1/q pedidos; distribución geométrica).
+ * Estadística con los pedidos que la app ya vio (no con lo cobrado, que la app no lee bien).
+ * - Qué tan cerca está el pedido de tu vara.
+ * - Percentil: qué tan bueno es comparado con los que entran a esta hora (una hora antes o después);
+ *   si a esa hora todavía hay pocos, se compara con todos los del día.
+ * - Chance de que entre uno mejor en los próximos 10 minutos: los pedidos llegan de a uno con un ritmo
+ *   medido (minutos promedio entre pedidos) y cada uno es "mejor" con la proporción observada.
+ *   Con esos dos datos, la chance en t minutos es 1 − e^(−proporción × t / minutos entre pedidos).
  */
 object Stats {
     private const val DIAS = 30
-    private const val MIN_N = 15
+    private const val MIN_N = 6
+    private const val VENTANA_MIN = 10.0
 
     private fun horaDe(ts: Long): Int { val cal = Calendar.getInstance(); cal.timeInMillis = ts; return cal.get(Calendar.HOUR_OF_DAY) }
 
@@ -1299,40 +1304,46 @@ object Stats {
         return (pr - ck * km) / (min / 60.0)
     }
 
-    /** Pedidos de los últimos 30 días que entraron a esta hora (una hora antes o después). */
-    private fun parecidos(c: Context, ahora: Long): List<org.json.JSONObject> {
-        val h = horaDe(ahora)
-        val desde = ahora - DIAS * 86400000L
-        return Store.pedidos(c).filter {
-            val ts = it.optLong("ts")
-            ts in desde until ahora - 60000 && Math.abs(horaDe(ts) - h) <= 1
-        }
-    }
+    fun texto(c: Context, nh: Double, vara: Double): String {
+        val partes = ArrayList<String>()
+        if (vara > 0 && nh < vara) partes.add("Llega al " + Math.round(100 * nh / vara).coerceAtLeast(0) + "% de tu vara")
 
-    fun texto(c: Context, nh: Double): String {
         val ahora = System.currentTimeMillis()
         val ck = Plan.costoKm(c)
-        val lista = parecidos(c, ahora)
-        val vals = lista.mapNotNull { netoHora(it, ck) }
-        if (vals.size < MIN_N) return "Estadística: junto pedidos de esta hora (" + vals.size + " de " + MIN_N + ")"
-        // percentil con rango medio (los empates cuentan la mitad)
-        val menores = vals.count { it < nh }
-        val iguales = vals.count { it == nh }
-        val q = (menores + 0.5 * iguales) / vals.size
-        val pctl = Math.round(q * 100).toInt().coerceIn(0, 100)
-        var s = "Mejor que el " + pctl + "% de los pedidos de esta hora"
-        val gap = minutosEntrePedidos(lista)
-        val pMejor = 1.0 - q
-        if (gap != null && pMejor > 0.02) {
-            val espera = gap / pMejor
-            s += if (espera < 90) " · uno mejor entra cada ~" + Math.round(espera) + " min" else " · uno mejor tarda más de 1 h y media"
-        } else if (pMejor <= 0.02) {
-            s += " · casi no entran mejores"
+        val todos = Store.pedidos(c).filter { val ts = it.optLong("ts"); ts in (ahora - DIAS * 86400000L) until (ahora - 60000) }
+        val h = horaDe(ahora)
+        var pool = todos.filter { Math.abs(horaDe(it.optLong("ts")) - h) <= 1 }
+        var donde = "de esta hora"
+        if (pool.size < MIN_N) { pool = todos; donde = "del día" }
+        val vals = pool.mapNotNull { netoHora(it, ck) }
+        if (vals.size < MIN_N) {
+            partes.add("Estadística: junto pedidos (" + vals.size + " de " + MIN_N + ")")
+            return partes.joinToString(" · ")
         }
-        return s
+
+        // percentil con rango medio (los empates cuentan la mitad)
+        val q = (vals.count { it < nh } + 0.5 * vals.count { it == nh }) / vals.size
+        partes.add("Mejor que el " + Math.round(q * 100).toInt().coerceIn(0, 100) + "% de los pedidos " + donde + " (" + vals.size + ")")
+
+        // si no llega a la vara, la pregunta es si entra uno que llegue; si llega, si entra uno mejor
+        val objetivo = if (vara > 0 && nh < vara) vara else nh
+        val pMejor = vals.count { it > objetivo }.toDouble() / vals.size
+        val que = if (objetivo == nh) "uno mejor" else "uno que llegue a tu vara"
+        val gap = minutosEntrePedidos(pool)
+        if (pMejor <= 0.0) {
+            partes.add("Casi nunca entra " + que)
+        } else if (gap != null) {
+            val chance = 1 - Math.exp(-pMejor * VENTANA_MIN / gap)
+            val cada = gap / pMejor
+            partes.add("Chance de " + que + " en 10 min: " + Math.round(chance * 100) + "%" +
+                (if (cada < 120) " (uno cada ~" + Math.round(cada) + " min)" else ""))
+        } else {
+            partes.add(Math.round(pMejor * 10).toString() + " de cada 10 pedidos son " + (if (objetivo == nh) "mejores" else "de tu vara o más"))
+        }
+        return partes.joinToString(" · ")
     }
 
-    /** Mediana de minutos entre pedidos seguidos del mismo día (sin contar cortes de más de 40 min). */
+    /** Promedio de minutos entre pedidos seguidos (sin contar cortes de más de 40 min, que son viajes o pausas). */
     private fun minutosEntrePedidos(l: List<org.json.JSONObject>): Double? {
         val ts = l.map { it.optLong("ts") }.sorted()
         val gaps = ArrayList<Double>()
@@ -1340,9 +1351,8 @@ object Stats {
             val g = (ts[i] - ts[i - 1]) / 60000.0
             if (g in 0.3..40.0) gaps.add(g)
         }
-        if (gaps.size < 10) return null
-        gaps.sort()
-        return gaps[gaps.size / 2]
+        if (gaps.size < 4) return null
+        return gaps.average()
     }
 }
 EOF_ALVOLANTE
@@ -1364,7 +1374,7 @@ import java.net.URL
  */
 object Plan {
     /** Link de la pestaña "Al volante" publicada en la web como CSV. Se puede cambiar en Configuración. */
-    const val URL_DEF = "__PLAN_URL__"
+    const val URL_DEF = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSS9IHZ3G6iz1Xh0zKj8iZDPq4KD_T2cYNkpLOVd7gRygNPU-7JOSbKWK8_EaZ4eqplQhvmLiiHMWy6/pub?gid=3004&single=true&output=csv"
 
     private val h = Handler(Looper.getMainLooper())
     @Volatile private var cache: JSONObject? = null
@@ -1392,6 +1402,8 @@ object Plan {
     fun costoKm(c: Context): Double = num(c, "costo_km", 300.0)
     fun netoHoraPromedio(c: Context): Double = num(c, "neto_hora", 12000.0)
     fun varaHora(c: Context, hora: Int): Double = num(c, "hora_" + hora, netoHoraPromedio(c))
+    /** La vara: tu neto por hora real (jornadas recientes pesan más). Es la misma a toda hora. */
+    fun vara(c: Context): Double = num(c, "vara", netoHoraPromedio(c))
 
     /** Las horas que mejor pagan según la planilla (las que tienen dato propio primero). */
     fun mejoresHoras(c: Context, n: Int): List<Pair<Int, Double>> {
