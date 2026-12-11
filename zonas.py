@@ -144,18 +144,7 @@ try:
         log("Ciudad: no se pudo bajar")
 except Exception as e:
     log("Ciudad error", repr(e)[:160])
-try:
-    res = ckan_resources("https://datos.gob.ar", ["registro-nacional-de-barrios-populares", "habitat-registro-nacional-barrios-populares"], "registro nacional barrios populares")
-    g = geojson_de(res)
-    if not g:
-        res = ckan_resources("https://datosabiertos.desarrollosocial.gob.ar", ["registro-nacional-de-barrios-populares"], "barrios populares")
-        g = geojson_de(res)
-    if g:
-        log("Provincia (RENABAP):", procesar(g, True, salida, vistos), "poligonos")
-    else:
-        log("RENABAP: no se pudo bajar")
-except Exception as e:
-    log("RENABAP error", repr(e)[:160])
+# Provincia: ya no se baja (en Provincia la burbuja es violeta y no se revisan zonas peligrosas)
 
 log("Total:", len(salida), "poligonos")
 if salida:

@@ -36,8 +36,8 @@ android {
         applicationId = "com.pablo.alvolante"
         minSdk = 29
         targetSdk = 34
-        versionCode = 8
-        versionName = "2.1"
+        versionCode = 9
+        versionName = "3.0"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     signingConfigs {
@@ -96,6 +96,10 @@ package com.pablo.alvolante
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -131,10 +135,14 @@ class DidiReaderService : AccessibilityService() {
     private var scheduled = false
     private var lastSeenReq = 0L
     private var currentSig: String? = null
-    private var currentTs = 0L
     private var currentPedido: Pedido? = null
     private var currentRiesgo: Riesgo? = null
+    // el último pedido mostrado, para saber si lo tomaste (sirve para aprender tus zonas)
     private var pendingTs = 0L
+    private var pendingOrig: String? = null
+    private var pendingDest: String? = null
+    private var pendingVerde = false
+    private val vistos = LinkedHashMap<String, Long>()
     private var lastOcr = 0L
     private var ocrBusy = false
     private var urgent = false
@@ -161,6 +169,7 @@ class DidiReaderService : AccessibilityService() {
         lastDidiEvent = System.currentTimeMillis()
         soloDidi()
         Zonas.cargar(this)
+        Thread { Store.limpiarViejo(this) }.start()
         h.post(tick)
         h.postDelayed(autoApagado, 60000)
     }
@@ -259,7 +268,6 @@ class DidiReaderService : AccessibilityService() {
         revisarEstado(lines, now)
 
         val p = Parser.parse(lines)
-        if (lines.any { Parser.minRx.containsMatchIn(it) }) Store.saveSnap(this, lines, p != null)
         if (p != null) { handlePedido(p, now); return }
         maybeOcr()
     }
@@ -269,8 +277,9 @@ class DidiReaderService : AccessibilityService() {
         val low = lines.joinToString(" ").lowercase()
         val enViaje = VIAJE.any { low.contains(it) }
         if (enViaje && pendingTs > 0 && now - pendingTs < 300000 && now - lastSeenReq > 1500) {
-            Store.setTomado(this, pendingTs, true)
+            val o = pendingOrig; val d = pendingDest; val v = pendingVerde
             pendingTs = 0
+            Thread { Store.tomado(this, o, d, v) }.start()
         }
     }
 
@@ -280,21 +289,24 @@ class DidiReaderService : AccessibilityService() {
         if (sig == currentSig) return
         currentSig = sig
         currentPedido = p
-        val usarZona = Store.getD(this, "zp", 15.0) > 0
-        currentRiesgo = if (usarZona) Riesgo(true, null, null, false, false) else null
+        currentRiesgo = Riesgo(true, null, null, false)
         val ev = Evaluator.eval(this, p, currentRiesgo)
-        overlay?.show(ev, p)
-        val ts = Store.logPedido(this, p, ev)
-        currentTs = ts
-        pendingTs = ts
-        if (usarZona) {
-            Zonas.evaluar(this, p) { r ->
-                if (currentSig == sig) {
-                    currentRiesgo = r
-                    val ev2 = Evaluator.eval(this, p, r)
-                    overlay?.show(ev2, p)
-                    Store.actualizarEval(this, ts, ev2)
-                }
+        overlay?.show(ev)
+        pendingTs = now
+        pendingOrig = p.origin
+        pendingDest = p.dest
+        pendingVerde = ev.scoreBase >= 1.0
+        // un pedido verde cuenta una sola vez para la zona de destino, aunque reaparezca
+        vistos.entries.removeAll { now - it.value > 600000 }
+        if (pendingVerde && !vistos.containsKey(sig)) {
+            vistos[sig] = now
+            val d = p.dest
+            Thread { Store.verde(this, d) }.start()
+        }
+        Zonas.evaluar(this, p) { r ->
+            if (currentSig == sig) {
+                currentRiesgo = r
+                overlay?.show(Evaluator.eval(this, p, r))
             }
         }
     }
@@ -316,14 +328,19 @@ class DidiReaderService : AccessibilityService() {
                     var bmp: Bitmap? = null
                     try {
                         val hb = r.hardwareBuffer
-                        bmp = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
+                        bmp = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true)
                         hb.close()
                     } catch (e: Exception) { }
                     val b = bmp
                     if (b == null) { ocrBusy = false; return }
-                    // se lee debajo de la burbuja (si está), y a resolución moderada para gastar menos
-                    val top = (overlay?.bottomPx() ?: 0).coerceIn(0, b.height / 2)
-                    var crop = Bitmap.createBitmap(b, 0, top, b.width, b.height - top)
+                    // se tapa la burbuja (para no leerse a sí misma) y se lee a resolución moderada para gastar menos
+                    val rc = overlay?.rect()
+                    if (rc != null) {
+                        val pt = Paint()
+                        pt.color = Color.WHITE
+                        try { Canvas(b).drawRect(rc, pt) } catch (e: Exception) { }
+                    }
+                    var crop = b
                     if (crop.width > 1080) {
                         val k = 1080.0 / crop.width
                         crop = Bitmap.createScaledBitmap(crop, 1080, (crop.height * k).toInt(), true)
@@ -341,95 +358,77 @@ class DidiReaderService : AccessibilityService() {
     }
 
     private fun onOcrText(raw: List<String>) {
-        val own = listOf("neto por hora", "min en total", "Destino:", "Te quedan", "Rechazo libre", "Búsqueda lejana", "Zona peligrosa", "Zona: ", "Mejor que el", "Estadística:", "Llega al", "Chance de", "de cada 10", "Casi nunca entra")
+        val own = listOf(" /h", "comb. ≈", "Zona peligrosa", "no solés ir", "zona tuya", "zona conocida")
         val lines = raw.map { it.trim() }.filter { l -> l.isNotEmpty() && own.none { l.contains(it) } }
         val now = System.currentTimeMillis()
         revisarEstado(lines, now)
         val p = Parser.parse(lines)
-        if (lines.any { Parser.minRx.containsMatchIn(it) }) Store.saveSnap(this, listOf("[leído con foto]") + lines, p != null)
         if (p != null) handlePedido(p, now)
     }
 
     fun test() {
         val p = Pedido(9900.0, "1,2", 3, 0.316, 29, 8.1, "Balvanera", "Puerto Madero",
             "Tucumán 3231, CABA - Balvanera", "Violeta Parra 1677, CABA - Puerto Madero")
-        overlay?.show(Evaluator.eval(this, p, null), p)
+        overlay?.show(Evaluator.eval(this, p, null))
         h.postDelayed({ if (currentSig == null) overlay?.hide() }, 8000)
     }
 }
 
+/** La burbuja: chica, sobre la mitad izquierda, para que la derecha (cancelar / rechazar de DiDi) quede libre. */
 class Overlay(private val ctx: Context) {
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var view: View? = null
-    private var y = 0
     private val h = Handler(Looper.getMainLooper())
     private val hideR = Runnable { hide() }
 
     private fun dp(v: Double): Int = (v * ctx.resources.displayMetrics.density).toInt()
 
-    fun bottomPx(): Int {
-        val v = view ?: return 0
-        return y + v.height + dp(8.0)
+    /** Dónde está la burbuja en la pantalla (para taparla al leer con foto). */
+    fun rect(): Rect? {
+        val v = view ?: return null
+        if (v.width == 0) return null
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        return Rect(loc[0] - dp(4.0), loc[1] - dp(4.0), loc[0] + v.width + dp(4.0), loc[1] + v.height + dp(4.0))
     }
 
-    fun show(e: Eval, p: Pedido) {
+    fun show(e: Eval) {
         hide()
-        val k = if (e.level == 4) 1.2f else 1f
         val box = LinearLayout(ctx)
         box.orientation = LinearLayout.VERTICAL
-        box.setPadding(dp(18.0), dp(12.0), dp(18.0), dp(14.0))
+        box.setPadding(dp(14.0), dp(10.0), dp(14.0), dp(12.0))
         val bg = GradientDrawable()
         bg.setColor(e.color)
-        bg.cornerRadius = dp(20.0).toFloat()
+        bg.cornerRadius = dp(18.0).toFloat()
         box.background = bg
         box.elevation = dp(8.0).toFloat()
-
-        val top = LinearLayout(ctx)
-        top.orientation = LinearLayout.HORIZONTAL
-        top.gravity = Gravity.CENTER_VERTICAL
-        val t1 = TextView(ctx)
-        t1.text = e.label + " · " + Fmt.money(p.price)
-        t1.textSize = 20f * k
-        t1.typeface = Typeface.DEFAULT_BOLD
-        t1.setTextColor(e.textColor)
-        top.addView(t1, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        val t2 = TextView(ctx)
-        t2.text = Fmt.pct(e.pct)
-        t2.textSize = 34f * k
-        t2.typeface = Typeface.DEFAULT_BOLD
-        t2.setTextColor(e.textColor)
-        t2.setPadding(dp(14.0), 0, 0, 0)
-        top.addView(t2)
-        box.addView(top)
 
         fun line(t: String, size: Float, bold: Boolean) {
             if (t.isEmpty()) return
             val tv = TextView(ctx)
             tv.text = t
-            tv.textSize = size * k
+            tv.textSize = size
             tv.setTextColor(e.textColor)
+            tv.maxLines = 2
             if (bold) tv.typeface = Typeface.DEFAULT_BOLD
             box.addView(tv)
         }
-        line(Fmt.money(e.netoHora) + " neto por hora · tu vara " + Fmt.money(e.vara), 17f, true)
-        line(Fmt.num(p.pKm + p.tKm, 1) + " km y " + (p.pMin + p.tMin) + " min en total (" + p.pMin + " min para buscarlo)", 14f, false)
-        line("Te quedan " + Fmt.money(e.neto) + " después de " + Fmt.money(e.comb) + " de combustible", 14f, false)
-        line(e.estadistica, 14f, false)
-        line(e.zona, 14f, false)
-        line(e.riesgo, 14f, true)
-        line(e.extras, 14f, true)
+        line(Fmt.miles(e.porHora) + " /h", 30f, true)
+        line(e.label + " · " + e.min + " min", 17f, true)
+        line(e.aviso, 13f, true)
+        if (!e.comb.isNaN()) line("comb. ≈ " + Fmt.miles(e.comb), 12f, false)
 
+        val w = (ctx.resources.displayMetrics.widthPixels * 0.5).toInt()
         val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
+            w,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
-        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        y = dp(Store.getD(ctx, "overlay_y", 70.0))
-        lp.y = y
-        lp.horizontalMargin = 0.03f
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = dp(6.0)
+        lp.y = dp(Store.getD(ctx, "overlay_y", 70.0))
         try { wm.addView(box, lp); view = box } catch (ex: Exception) { }
         h.removeCallbacks(hideR)
         h.postDelayed(hideR, 40000)
@@ -524,7 +523,7 @@ class MainActivity : Activity() {
         sv.addView(root)
         setContentView(sv)
         Zonas.cargar(this)
-        Store.limpiarViejo(this)
+        Thread { Store.limpiarViejo(this) }.start()
     }
 
     override fun onSaveInstanceState(o: Bundle) {
@@ -744,109 +743,76 @@ class MainActivity : Activity() {
         chip.setOnClickListener { show("conf") }
         head.addView(chip)
 
-        // lo que viene de la planilla
+        // meta del día: sale de la planilla (lo que hay que hacer hoy para cubrir los gastos de la semana)
         if (!Plan.tiene(this)) {
             val box = card(AMBAR)
-            tv(box, "Falta conectar la planilla", 18f, true, AMBAR[1], 0)
+            tv(box, "Falta leer la planilla", 18f, true, AMBAR[1], 0)
             tv(box, if (Plan.url(this).isEmpty()) "Pegá el link de la pestaña \"Al volante\" en Configuración." else if (leyendoPlan) "Leyendo…" else "Todavía no la pude leer. Revisá que tengas internet.", 14f, false, AMBAR[2], 4)
             box.setOnClickListener { show("conf") }
         } else {
             val box = card(VERDE)
-            tv(box, "Meta de hoy (neta de combustible)", 13f, false, VERDE[2], 0)
-            tv(box, Fmt.money(Plan.num(this, "meta_hoy", 100000.0)), 28f, true, VERDE[1], 2)
+            tv(box, "Meta de hoy (para cubrir los gastos de la semana)", 13f, false, VERDE[2], 0)
+            tv(box, Fmt.money(Plan.num(this, "meta_hoy", 0.0)), 28f, true, VERDE[1], 2)
             val llevas = Plan.num(this, "hoy_neto", 0.0)
             if (llevas > 0) {
                 val falta = Plan.num(this, "meta_hoy", 0.0) - llevas
                 tv(box, "Llevás " + Fmt.money(llevas) + (if (falta > 0) " · faltan " + Fmt.money(falta) else " · meta cumplida"), 15f, true, VERDE[1], 4)
             }
-            val hs = Plan.num(this, "horas_necesarias", 0.0)
-            if (hs > 0) tv(box, "Al ritmo promedio (" + Fmt.money(Plan.netoHoraPromedio(this)) + " neto por hora) son unas " + Fmt.num(hs, 1) + " horas.", 14f, false, VERDE[2], 4)
             val sem = Plan.num(this, "semana_meta", 0.0)
             val semN = Plan.num(this, "semana_neto", 0.0)
             if (sem > 0 && semN > 0) tv(box, "Semana: " + Fmt.money(semN) + " de " + Fmt.money(sem), 14f, false, VERDE[2], 2)
-
-            val m = row()
-            metric(m, "Tu vara (neto por hora)", Fmt.money(Evaluator.varaAhora(this)))
-            metric(m, "Combustible por km", Fmt.money(Plan.costoKm(this)))
-            val mejores = Plan.mejoresHoras(this, 3)
-            if (mejores.isNotEmpty()) nota("Horas que mejor te vienen pagando: " + mejores.joinToString(", ") { it.first.toString() + " a " + (it.first + 1) + " h" } + " (solo informativo: la vara es la misma a toda hora)")
             nota("Planilla leída " + fechaHora(Plan.leidoTs(this)) + (if (leyendoPlan) " · actualizando…" else ""))
         }
+
+        val m = row()
+        metric(m, "Tu meta por hora", Fmt.money(Evaluator.metaAhora(this)))
+        val ck = Plan.costoKm(this)
+        metric(m, "Combustible por km", if (ck.isNaN()) "—" else Fmt.money(ck))
 
         val r1 = row()
         r1.setPadding(0, dp(6), 0, 0)
         val x = Evaluator.exig(this)
-        tile(r1, "🎯", "Tu vara", Evaluator.EXIG_TXT[x] + " · zonas", VERDE) { show("vara") }
-        tile(r1, "⚙", "Configuración", "Planilla, lectura, seguridad", GRIS) { show("conf") }
+        tile(r1, "🎯", "Tu meta", Evaluator.EXIG_TXT[x] + " · zonas", VERDE) { show("vara") }
+        tile(r1, "⚙", "Configuración", "Planilla, lectura, burbuja", GRIS) { show("conf") }
         if (on) btn("Apagar la lectura ahora (para usar el banco)") {
             val s = DidiReaderService.instance
             if (s != null) { s.apagar(); toast("Lectura apagada.") } else startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             root.postDelayed({ show("home") }, 600)
         }
-
-        h2("Últimos pedidos")
-        val list = Store.ultimosPedidos(this, 3)
-        if (list.isEmpty()) p("Todavía no leí pedidos.")
-        for (o in list) {
-            val r = row()
-            r.setPadding(0, dp(6), 0, dp(6))
-            val lv = o.optInt("lv", 2).coerceIn(0, 4)
-            val dot = TextView(this)
-            dot.text = "●  "
-            dot.textSize = 18f
-            dot.setTextColor(Evaluator.NIVEL_DOT[lv])
-            r.addView(dot)
-            val orig = o.optString("o").ifEmpty { "?" }
-            val dest = o.optString("d").ifEmpty { "?" }
-            val acc = o.optBoolean("acc")
-            val txt = TextView(this)
-            txt.text = Store.hora(o.getLong("ts")) + " · " + orig + " → " + dest + (if (acc) " · tomado" else "")
-            txt.textSize = 15f
-            r.addView(txt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val pc = TextView(this)
-            pc.text = if (o.has("pct")) Fmt.pct(o.getInt("pct")) else ""
-            pc.textSize = 16f
-            pc.setTypeface(pc.typeface, Typeface.BOLD)
-            r.addView(pc)
-            val ts = o.getLong("ts")
-            r.setOnClickListener { Store.setTomado(this, ts, !acc); toast(if (acc) "Marcado como no tomado." else "Marcado como tomado."); show("home") }
-        }
-        if (list.isNotEmpty()) nota("Tocá un pedido para corregir si lo tomaste o no (así aprende tus zonas).")
     }
 
-    // ---------- tu vara ----------
+    // ---------- tu meta ----------
     private fun vara() {
         back()
-        h1("Tu vara")
-        p("Un pedido conviene si lo que te deja limpio por hora (precio menos el combustible de sus km, por los minutos de buscarlo y del viaje) llega a tu vara.")
-        nota("La vara es tu neto por hora real: sale de las jornadas que cerrás cada día con pasito a pasito, y las más recientes pesan más. Es la misma a toda hora: si en un horario entran pedidos baratos, no se baja. La app te dice cuánto le falta al pedido y qué chance hay de que entre uno mejor pronto, y vos decidís si esperás.")
-        if (Plan.tiene(this)) {
-            p("Hoy tu vara es " + Fmt.money(Plan.vara(this)) + " neto por hora (con " + Plan.num(this, "vara_dias", 0.0).toInt() + " jornadas cerradas).")
-        }
+        h1("Tu meta")
+        p("Cada pedido se calcula por tiempo: el precio dividido los minutos para ir a buscarlo más los minutos del viaje. Eso da cuánto paga por hora, y se compara con tu meta.")
+        field("Meta por hora (en pesos)", "meta_hora", "12000", false)
+        nota("Si lo dejás vacío, usa 12.000.")
 
         h2("¿Qué tan exigente?")
-        opciones(listOf(Pair("Relajado", "0"), Pair("Normal", "1"), Pair("Exigente", "2")), Store.getS(this, "exig", "1")) {
+        opciones(listOf(Pair("Tranquilo", "0"), Pair("Normal", "1"), Pair("Exigente", "2")), Store.getS(this, "exig", "1")) {
             Store.setS(this, "exig", it)
         }
-        nota("Relajado baja la vara un 10%; Exigente la sube un 15%. Normal usa la de la planilla tal cual.")
+        nota("Tranquilo baja la meta un 10%; Exigente la sube un 15%.")
 
         h2("Colores")
-        p("Rojo: menos del 85% de la vara · Amarillo: justo · Verde: desde la vara · ★ desde 30% arriba · ★★ desde 60% arriba.")
+        p("Rojo: menos del 85% de la meta · Amarillo: justo · Verde: llega a la meta · ★ 30% arriba · ★★ 60% arriba.")
+        p("Violeta: el destino es en Provincia, pague lo que pague.")
+        p("El combustible no cambia el color. Si la planilla tiene el costo por km, la burbuja lo muestra abajo, chiquito.")
 
         h2("Zonas")
-        p("Zona de destino (aprende sola: tus zonas, la demanda y los verdes que dejás pasar)")
-        opciones(listOf(Pair("No influye", "0"), Pair("Influye", "1")), if (Store.getB(this, "zona_dest", true)) "1" else "0") {
+        p("Microcentro en rojo (zona peatonal, Av. Córdoba, Alem, Av. Belgrano y 9 de Julio)")
+        opciones(listOf(Pair("Sí", "1"), Pair("No", "0")), if (Store.getB(this, "micro_on", true)) "1" else "0") {
+            Store.setB(this, "micro_on", it == "1")
+        }
+        p("Zona peligrosa en Capital (barrios populares, o cuando DiDi marca zona de riesgo): resta 15%, y más de noche, en efectivo o con pasajero nuevo")
+        opciones(listOf(Pair("Influye", "1"), Pair("No influye", "0")), if (Store.getB(this, "zp_on", true)) "1" else "0") {
+            Store.setB(this, "zp_on", it == "1")
+        }
+        p("Zonas aprendidas: suma un poco si el destino es una zona tuya, y resta si siempre dejás pasar los verdes que van ahí")
+        opciones(listOf(Pair("Influye", "1"), Pair("No influye", "0")), if (Store.getB(this, "zona_dest", true)) "1" else "0") {
             Store.setB(this, "zona_dest", it == "1")
         }
-        p("Zona peligrosa (barrios populares de Ciudad y Provincia, o cuando DiDi marca zona de riesgo)")
-        opciones(listOf(Pair("No influye", "0"), Pair("Resta 15%", "15"), Pair("Resta 35%", "35")), Store.getS(this, "zp", "15")) {
-            Store.setS(this, "zp", it)
-        }
-        nota("Resta más si además es de noche (21 a 6 h), en efectivo o con pasajero nuevo.")
-
-        h2("Estadística en la burbuja")
-        p("Con los pedidos que va viendo, la app te dice: cuánto le falta al pedido para llegar a tu vara, qué tan bueno es comparado con los que entran a esa hora, y qué chance hay de que en los próximos 10 minutos entre uno mejor (o uno que llegue a tu vara).")
-        nota("Arranca con 6 pedidos. Si a esa hora todavía hay pocos, compara con los de todo el día. Mientras más usás la app, más fina se pone.")
     }
 
     // ---------- configuración ----------
@@ -855,7 +821,7 @@ class MainActivity : Activity() {
         h1("Configuración")
 
         h2("Planilla Presupuesto 2027")
-        p("La app lee la pestaña \"Al volante\" cada vez que la abrís. No escribe nada en la planilla.")
+        p("La app lee la pestaña \"Al volante\" cada vez que la abrís: la meta del día y el costo de combustible por km. No escribe nada en la planilla.")
         p("Link de la pestaña publicada:")
         val e = EditText(this)
         e.textSize = 14f
@@ -868,15 +834,16 @@ class MainActivity : Activity() {
         if (Plan.tiene(this)) nota("Última lectura: " + fechaHora(Plan.leidoTs(this)) + " · calculada en la planilla: " + Plan.texto(this, "fecha"))
 
         h2("Lectura de DiDi")
-        p(if (isServiceOn()) "Activa. Cuando entre un pedido aparece el semáforo arriba de la pantalla." else "Apagada. Activala para ver el semáforo.")
+        p(if (isServiceOn()) "Activa. Cuando entra un pedido aparece la burbuja arriba a la izquierda." else "Apagada. Activala para ver la burbuja.")
         if (Build.VERSION.SDK_INT < 30) p("⚠ Tu Android es anterior a la versión 11: no permite leer la tarjeta con foto, y DiDi no deja leerla como texto.")
         btn("Activar o desactivar la lectura") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        btn("Probar el semáforo") {
+        btn("Probar la burbuja") {
             val s = DidiReaderService.instance
-            if (s == null) toast("Primero activá la lectura de DiDi.") else { s.test(); toast("Mirá arriba de la pantalla.") }
+            if (s == null) toast("Primero activá la lectura de DiDi.") else { s.test(); toast("Mirá arriba a la izquierda.") }
         }
         sw("Leer la tarjeta con foto cuando DiDi no deja leer el texto", "ocr", true)
         field("Altura de la burbuja desde arriba", "overlay_y", "70", false)
+        nota("La burbuja ocupa la mitad izquierda; la derecha queda libre para cancelar o rechazar en DiDi.")
 
         h2("Seguridad (para que no moleste al banco)")
         p("• La app solo mira DiDi: en cuanto lo reconoce, deja de recibir lo que pasa en las demás apps.")
@@ -885,8 +852,7 @@ class MainActivity : Activity() {
             Store.setS(this, "auto_off", it)
         }
         p("• Antes de abrir el banco o Naranja X, tocá \"Apagar la lectura ahora\" en el inicio.")
-        p("• Para prenderla rápido al empezar: en Ajustes > Accesibilidad > Al volante, activá el \"Acceso directo\" con las teclas de volumen. Después alcanza con mantener las dos teclas de volumen 3 segundos.")
-        nota("Los bancos desconfían de cualquier app con Accesibilidad que no viene de Play Store. Con la lectura apagada, el banco no la ve activa.")
+        p("• Para prenderla rápido al empezar: en Ajustes > Accesibilidad > Al volante, activá el \"Acceso directo\" con las teclas de volumen.")
         btn("Que Samsung no la apague (batería sin restricciones)") {
             try {
                 startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + packageName)))
@@ -901,9 +867,9 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
         }
 
-        h2("Zonas")
+        h2("Zonas aprendidas")
         val nz = Zonas.cantidad()
-        p(if (nz > 0) "Zonas peligrosas cargadas: " + nz + " polígonos oficiales de barrios populares." else if (nz == 0) "No hay polígonos de zonas peligrosas en esta versión." else "Cargando zonas peligrosas…")
+        p(if (nz > 0) "Zonas peligrosas de Capital cargadas: " + nz + " barrios populares." else if (nz == 0) "No hay zonas peligrosas en esta versión." else "Cargando zonas peligrosas…")
         p("Para enseñarle tus zonas: prendé \"Modo aprender\", abrí el historial de viajes en DiDi y bajá despacio. Apagalo cuando termines. También podés leer capturas del historial.")
         sw("Modo aprender", "aprender", false)
         btn("Leer capturas del historial") {
@@ -960,8 +926,7 @@ class MainActivity : Activity() {
         val txt = "Versión " + (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }) +
             "\nDiDi reconocido como: " + Store.getS(this, "didi_pkg", "(todavía no)") +
             "\n\nApps que vi:\n" + (if (pk.isEmpty()) "(ninguna todavía)" else pk) +
-            "\n\nÚltimo texto leído de DiDi:\n" + (if (ll.isEmpty()) "(nada todavía)" else ll.joinToString("\n")) +
-            "\n\nÚltimas pantallas de DiDi con minutos:\n" + Store.snapsTexto(this)
+            "\n\nÚltimo texto leído de DiDi:\n" + (if (ll.isEmpty()) "(nada todavía)" else ll.joinToString("\n"))
         val t = TextView(this)
         t.text = txt
         t.setTextIsSelectable(true)
@@ -1006,24 +971,25 @@ data class Pedido(
     val riesgoDidi: Boolean = false
 )
 
-/** Resultado del chequeo de zona peligrosa (polígonos oficiales). */
-data class Riesgo(val pendiente: Boolean, val origen: String?, val destino: String?, val cerca: Boolean, val sinUbicar: Boolean)
+/** Lo que se averigua ubicando las direcciones (en segundo plano). */
+data class Riesgo(
+    val pendiente: Boolean,
+    val peligro: String?,        // barrio popular de Capital donde cae el origen o el destino
+    val provincia: Boolean?,     // destino en Provincia (null: no se sabe)
+    val microcentro: Boolean     // destino en el microcentro
+)
 
 data class Eval(
-    val neto: Double,
-    val netoHora: Double,
-    val vara: Double,
-    val comb: Double,
-    val score: Double,
-    val pct: Int,
+    val porHora: Double,
+    val meta: Double,
+    val min: Int,
     val level: Int,
     val color: Int,
     val textColor: Int,
     val label: String,
-    val zona: String,
-    val extras: String,
-    val riesgo: String,
-    val estadistica: String
+    val aviso: String,
+    val comb: Double,
+    val scoreBase: Double
 )
 
 object Fmt {
@@ -1039,6 +1005,8 @@ object Fmt {
         f.minimumFractionDigits = 0
         return f.format(v)
     }
+    /** Número con puntos de mil, sin signo de pesos (para la burbuja). */
+    fun miles(v: Double): String = if (v.isNaN() || v.isInfinite()) "-" else NumberFormat.getIntegerInstance(loc).format(Math.round(v))
     fun pct(p: Int): String = if (p >= 0) "+" + p + "%" else "−" + (-p) + "%"
 }
 
@@ -1166,15 +1134,16 @@ object Parser {
 }
 
 
+
+
 /**
- * Cómo se decide si un pedido conviene.
+ * Cómo se decide si un pedido conviene (versión 3, simple).
  *
- * Un pedido conviene si lo que deja limpio por hora (precio menos el combustible de sus km,
- * dividido por los minutos de buscarlo + viaje) llega a tu vara. La vara es una sola para todo el día:
- * tu neto por hora real de las jornadas cerradas (las recientes pesan más), que sale de la planilla
- * Presupuesto 2027, pestaña "Al volante". No se baja en las horas flojas: si a una hora entran
- * pedidos baratos, la app no los pinta de verde por eso; te dice cuánto falta y qué chance hay de que
- * entre uno mejor pronto, para que decidas si esperás.
+ * Por hora = precio ÷ (minutos para buscarlo + minutos del viaje) × 60.
+ * Se compara con tu meta por hora (12.000 pesos de entrada) corrida por Tranquilo / Normal / Exigente.
+ * El combustible NO entra en el color: se muestra aparte, chiquito, con el costo por km de la planilla.
+ * Destino en Provincia: burbuja violeta. Destino en el microcentro: rojo.
+ * Zonas peligrosas: solo barrios populares de Capital. Zonas aprendidas: ajuste chico.
  */
 object Evaluator {
     val NIVEL_BG = intArrayOf(
@@ -1191,20 +1160,24 @@ object Evaluator {
         Color.rgb(0xEA, 0xF3, 0xDE),
         Color.rgb(0xEA, 0xF3, 0xDE)
     )
-    val NIVEL_DOT = intArrayOf(
-        Color.rgb(0xE2, 0x4B, 0x4A),
-        Color.rgb(0xBA, 0x75, 0x17),
-        Color.rgb(0x63, 0x99, 0x22),
-        Color.rgb(0x3B, 0x6D, 0x11),
-        Color.rgb(0x27, 0x50, 0x0A)
-    )
     val NIVEL_TXT = arrayOf("No conviene", "Justo", "Conviene", "★ Muy bueno", "★★ Excelente")
+    val VIOLETA_BG = Color.rgb(0x5B, 0x2F, 0xB8)
+    val VIOLETA_FG = Color.rgb(0xF3, 0xEE, 0xFF)
 
-    /** Relajado, Normal, Exigente: cuánto se corre la vara de la planilla. */
+    /** Tranquilo, Normal, Exigente: cuánto se corre la meta por hora. */
     val EXIG = doubleArrayOf(0.90, 1.0, 1.15)
-    val EXIG_TXT = arrayOf("Relajado", "Normal", "Exigente")
+    val EXIG_TXT = arrayOf("Tranquilo", "Normal", "Exigente")
 
     fun exig(c: Context): Int = Store.getS(c, "exig", "1").toIntOrNull()?.coerceIn(0, 2) ?: 1
+
+    /** Meta por hora que cargaste (12.000 pesos si no cargaste nada). */
+    fun metaBase(c: Context): Double {
+        val t = Store.getS(c, "meta_hora", "").replace(".", "").replace(",", "").replace("$", "").trim()
+        val v = t.toDoubleOrNull()
+        return if (v != null && v >= 1000) v else 12000.0
+    }
+
+    fun metaAhora(c: Context): Double = metaBase(c) * EXIG[exig(c)]
 
     fun nivel(score: Double): Int = when {
         score >= 1.6 -> 4
@@ -1214,145 +1187,54 @@ object Evaluator {
         else -> 0
     }
 
-    fun horaAhora(): Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-
     fun nocheAhora(): Boolean {
-        val h = horaAhora()
+        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         return h >= 21 || h < 6
     }
 
-    fun varaAhora(c: Context): Double = Plan.vara(c) * EXIG[exig(c)]
-
     fun eval(c: Context, p: Pedido, r: Riesgo?): Eval {
-        val km = (p.pKm + p.tKm).coerceAtLeast(0.1)
         val min = (p.pMin + p.tMin).coerceAtLeast(1)
-        val comb = Plan.costoKm(c) * km
-        val neto = p.price - comb
-        val netoHora = neto / (min / 60.0)
-        val vara = varaAhora(c)
-        var score = if (vara > 0) netoHora / vara else 1.0
+        val porHora = p.price * 60.0 / min
+        val meta = metaAhora(c)
+        val base = if (meta > 0) porHora / meta else 1.0
+        var score = base
+        val avisos = ArrayList<String>()
 
-        // zona de destino aprendida: habitual + demanda - no deseada
-        var zona = if (p.dest != null) "Destino: " + p.dest else ""
+        // zonas aprendidas (ajuste chico)
         if (Store.getB(c, "zona_dest", true) && p.dest != null) {
             val z = Store.zonaFactor(c, p.dest)
             score *= (1 + z.first)
-            if (z.second.isNotEmpty()) zona += " · " + z.second
+            if (z.second.isNotEmpty()) avisos.add(z.second)
         }
 
-        // zona peligrosa
-        var riesgoTxt = ""
-        val zp = Store.getD(c, "zp", 15.0) / 100.0
-        val enZona = p.riesgoDidi || (r != null && (r.origen != null || r.destino != null))
-        if (zp > 0) {
-            if (enZona) {
-                var d = zp
-                val ag = ArrayList<String>()
-                if (nocheAhora()) { d += 0.10; ag.add("de noche") }
-                if (p.efectivo) { d += 0.05; ag.add("efectivo") }
-                if (p.nuevo) { d += 0.10; ag.add("pasajero nuevo") }
-                score *= (1 - d.coerceAtMost(0.8))
-                val donde = when {
-                    p.riesgoDidi -> "DiDi la marca como zona de riesgo"
-                    r?.destino != null -> "destino en " + r.destino
-                    else -> "origen en " + (r?.origen ?: "")
-                }
-                riesgoTxt = "⚠ Zona peligrosa: " + donde + (if (ag.isNotEmpty()) " · " + ag.joinToString(", ") else "") +
-                    (if (p.riesgoDidi) " · rechazarlo no te baja la tasa" else "")
-            } else if (r != null && r.cerca) {
-                riesgoTxt = "Cerca de un barrio popular"
-            } else if (r != null && r.pendiente) {
-                riesgoTxt = "Zona: verificando…"
-            } else if (r != null && r.sinUbicar) {
-                riesgoTxt = "Zona: no pude ubicar la dirección"
-            }
+        // zona peligrosa: solo Capital
+        if (Store.getB(c, "zp_on", true) && (r?.peligro != null || p.riesgoDidi)) {
+            var d = 0.15
+            if (nocheAhora()) d += 0.10
+            if (p.efectivo) d += 0.05
+            if (p.nuevo) d += 0.10
+            score *= (1 - d)
+            avisos.add(0, "⚠ Zona peligrosa" + (r?.peligro?.let { ": " + it } ?: ""))
         }
 
-        val level = nivel(score)
-        val pct = Math.round((score - 1.0) * 100).toInt()
-        val ex2 = ArrayList<String>()
-        if (p.mult != null) ex2.add("⚡" + p.mult + "x")
-        if (p.rechazoLibre && level <= 1) ex2.add("Rechazo libre")
-        if (p.pMin > 10 || (p.tKm > 0 && p.pKm > 0.4 * p.tKm)) ex2.add("Búsqueda lejana")
-        return Eval(neto, netoHora, vara, comb, score, pct, level, NIVEL_BG[level], NIVEL_FG[level], NIVEL_TXT[level],
-            zona, ex2.joinToString(" · "), riesgoTxt, Stats.texto(c, netoHora, vara))
-    }
-}
+        var level = nivel(score)
+        var bg = NIVEL_BG[level]
+        var fg = NIVEL_FG[level]
+        var label = NIVEL_TXT[level]
 
-/**
- * Estadística con los pedidos que la app ya vio (no con lo cobrado, que la app no lee bien).
- * - Qué tan cerca está el pedido de tu vara.
- * - Percentil: qué tan bueno es comparado con los que entran a esta hora (una hora antes o después);
- *   si a esa hora todavía hay pocos, se compara con todos los del día.
- * - Chance de que entre uno mejor en los próximos 10 minutos: los pedidos llegan de a uno con un ritmo
- *   medido (minutos promedio entre pedidos) y cada uno es "mejor" con la proporción observada.
- *   Con esos dos datos, la chance en t minutos es 1 − e^(−proporción × t / minutos entre pedidos).
- */
-object Stats {
-    private const val DIAS = 30
-    private const val MIN_N = 6
-    private const val VENTANA_MIN = 10.0
+        val micro = r?.microcentro == true || (p.dest != null && Store.key(p.dest) == "microcentro")
+        if (micro && Store.getB(c, "micro_on", true)) {
+            level = 0; bg = NIVEL_BG[0]; fg = NIVEL_FG[0]; label = "Microcentro"
+        }
 
-    private fun horaDe(ts: Long): Int { val cal = Calendar.getInstance(); cal.timeInMillis = ts; return cal.get(Calendar.HOUR_OF_DAY) }
+        val prov = r?.provincia ?: Lugar.cabaTexto(p.destAddr, p.dest)?.let { !it }
+        if (prov == true) {
+            bg = VIOLETA_BG; fg = VIOLETA_FG; label = "Provincia"
+        }
 
-    /** Neto por hora de un pedido guardado, con el costo por km de hoy. */
-    private fun netoHora(o: org.json.JSONObject, ck: Double): Double? {
-        val min = o.optDouble("min", 0.0)
-        val km = o.optDouble("km", 0.0)
-        val pr = o.optDouble("price", 0.0)
-        if (min < 1 || pr <= 0) return null
-        return (pr - ck * km) / (min / 60.0)
-    }
-
-    fun texto(c: Context, nh: Double, vara: Double): String {
-        val partes = ArrayList<String>()
-        if (vara > 0 && nh < vara) partes.add("Llega al " + Math.round(100 * nh / vara).coerceAtLeast(0) + "% de tu vara")
-
-        val ahora = System.currentTimeMillis()
         val ck = Plan.costoKm(c)
-        val todos = Store.pedidos(c).filter { val ts = it.optLong("ts"); ts in (ahora - DIAS * 86400000L) until (ahora - 60000) }
-        val h = horaDe(ahora)
-        var pool = todos.filter { Math.abs(horaDe(it.optLong("ts")) - h) <= 1 }
-        var donde = "de esta hora"
-        if (pool.size < MIN_N) { pool = todos; donde = "del día" }
-        val vals = pool.mapNotNull { netoHora(it, ck) }
-        if (vals.size < MIN_N) {
-            partes.add("Estadística: junto pedidos (" + vals.size + " de " + MIN_N + ")")
-            return partes.joinToString(" · ")
-        }
-
-        // percentil con rango medio (los empates cuentan la mitad)
-        val q = (vals.count { it < nh } + 0.5 * vals.count { it == nh }) / vals.size
-        partes.add("Mejor que el " + Math.round(q * 100).toInt().coerceIn(0, 100) + "% de los pedidos " + donde + " (" + vals.size + ")")
-
-        // si no llega a la vara, la pregunta es si entra uno que llegue; si llega, si entra uno mejor
-        val objetivo = if (vara > 0 && nh < vara) vara else nh
-        val pMejor = vals.count { it > objetivo }.toDouble() / vals.size
-        val que = if (objetivo == nh) "uno mejor" else "uno que llegue a tu vara"
-        val gap = minutosEntrePedidos(pool)
-        if (pMejor <= 0.0) {
-            partes.add("Casi nunca entra " + que)
-        } else if (gap != null) {
-            val chance = 1 - Math.exp(-pMejor * VENTANA_MIN / gap)
-            val cada = gap / pMejor
-            partes.add("Chance de " + que + " en 10 min: " + Math.round(chance * 100) + "%" +
-                (if (cada < 120) " (uno cada ~" + Math.round(cada) + " min)" else ""))
-        } else {
-            partes.add(Math.round(pMejor * 10).toString() + " de cada 10 pedidos son " + (if (objetivo == nh) "mejores" else "de tu vara o más"))
-        }
-        return partes.joinToString(" · ")
-    }
-
-    /** Promedio de minutos entre pedidos seguidos (sin contar cortes de más de 40 min, que son viajes o pausas). */
-    private fun minutosEntrePedidos(l: List<org.json.JSONObject>): Double? {
-        val ts = l.map { it.optLong("ts") }.sorted()
-        val gaps = ArrayList<Double>()
-        for (i in 1 until ts.size) {
-            val g = (ts[i] - ts[i - 1]) / 60000.0
-            if (g in 0.3..40.0) gaps.add(g)
-        }
-        if (gaps.size < 4) return null
-        return gaps.average()
+        val comb = if (ck.isNaN()) Double.NaN else ck * (p.pKm + p.tKm)
+        return Eval(porHora, meta, min, level, bg, fg, label, avisos.take(2).joinToString(" · "), comb, base)
     }
 }
 EOF_ALVOLANTE
@@ -1369,7 +1251,7 @@ import java.net.URL
 
 /**
  * Lo que la app lee de la planilla Presupuesto 2027 (pestaña "Al volante", publicada como CSV).
- * La planilla manda: metas, costo de combustible por km y la vara de cada hora.
+ * De la planilla salen la meta del día (para cubrir los gastos de la semana) y el costo de combustible por km.
  * La app solo lee; nunca escribe en la planilla.
  */
 object Plan {
@@ -1399,19 +1281,8 @@ object Plan {
     fun texto(c: Context, k: String): String = datos(c).optString(k, "")
     fun leidoTs(c: Context): Long = Store.getS(c, "plan_ts", "0").toLongOrNull() ?: 0L
 
-    fun costoKm(c: Context): Double = num(c, "costo_km", 300.0)
-    fun netoHoraPromedio(c: Context): Double = num(c, "neto_hora", 12000.0)
-    fun varaHora(c: Context, hora: Int): Double = num(c, "hora_" + hora, netoHoraPromedio(c))
-    /** La vara: tu neto por hora real (jornadas recientes pesan más). Es la misma a toda hora. */
-    fun vara(c: Context): Double = num(c, "vara", netoHoraPromedio(c))
-
-    /** Las horas que mejor pagan según la planilla (las que tienen dato propio primero). */
-    fun mejoresHoras(c: Context, n: Int): List<Pair<Int, Double>> {
-        val l = ArrayList<Pair<Int, Double>>()
-        for (hh in 6..22) { val v = num(c, "hora_" + hh, Double.NaN); if (!v.isNaN()) l.add(Pair(hh, v)) }
-        val prom = netoHoraPromedio(c)
-        return l.filter { it.second > prom }.sortedByDescending { it.second }.take(n)
-    }
+    /** Costo de combustible por km según la planilla (NaN si la planilla no lo trae). Solo informativo. */
+    fun costoKm(c: Context): Double = num(c, "costo_km", Double.NaN)
 
     /** Lee la planilla en segundo plano y avisa en el hilo principal: (ok, mensaje). */
     fun actualizar(c: Context, cb: (Boolean, String) -> Unit) {
@@ -1541,7 +1412,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-/** Lo que la app guarda en el teléfono: ajustes, pedidos vistos y zonas aprendidas. */
+/** Lo que la app guarda en el teléfono: ajustes y zonas aprendidas (no guarda historial de viajes). */
 object Store {
     private fun file(c: Context, n: String) = File(c.filesDir, n)
     private fun obj(c: Context, n: String): JSONObject = try { JSONObject(file(c, n).readText()) } catch (e: Exception) { JSONObject() }
@@ -1619,37 +1490,73 @@ object Store {
         return Math.sqrt(n.toDouble() / max)
     }
 
-    /** Zona de destino: suma si es tuya o tiene buena demanda a esta hora; resta si dejás pasar los verdes que van ahí. */
+    /**
+     * Zona de destino aprendida (ajuste chico):
+     * suma hasta 5% si es una zona tuya; resta hasta 20% si dejás pasar casi todos los verdes que van ahí.
+     */
     fun zonaFactor(c: Context, zona: String): Pair<Double, String> {
-        val all = pedidos(c)
-        val now = System.currentTimeMillis()
-        val zk = key(zona)
-        var gNot = 0
-        var gTak = 0
-        val banda = horaDe(now) / 3
-        val cuenta = HashMap<String, Int>()
-        for (o in all) {
-            if (key(o.optString("d")) == zk) {
-                if (o.optBoolean("acc")) gTak++ else if (o.optInt("lv", 0) >= 2 && now - o.getLong("ts") > 180000) gNot++
-            }
-            if (horaDe(o.getLong("ts")) / 3 == banda) { val oz = key(o.optString("o")); if (oz.isNotEmpty()) cuenta[oz] = (cuenta[oz] ?: 0) + 1 }
-        }
         var delta = 0.0
         val motivos = ArrayList<String>()
         val fam = familiarity(c, zona)
         if (fam != null && fam >= 0.3) { delta += 0.05 * fam; motivos.add(if (fam >= 0.6) "zona tuya" else "zona conocida") }
-        if (gNot + gTak >= 3) {
-            val pen = 0.20 * gNot / (gNot + gTak)
-            if (pen >= 0.04) { delta -= pen; motivos.add("no solés ir") }
-        }
-        val cz = cuenta[zk] ?: 0
-        val mx = cuenta.values.maxOrNull() ?: 0
-        if (cz >= 5 && mx > 0) {
-            val b = 0.05 * cz / mx
-            delta += b
-            if (b >= 0.025) motivos.add("buena demanda a esta hora")
+        val d = obj(c, "destinos.json").optJSONObject(key(zona))
+        if (d != null) {
+            val v = d.optInt("v", 0)
+            val t = d.optInt("t", 0).coerceAtMost(v)
+            if (v >= 3) {
+                val pen = 0.20 * (v - t) / v
+                if (pen >= 0.04) { delta -= pen; motivos.add("no solés ir") }
+            }
         }
         return Pair(delta, motivos.joinToString(" · "))
+    }
+
+    /** Un pedido verde que va a esta zona (cuenta una vez por pedido). */
+    @Synchronized fun verde(c: Context, zona: String?) {
+        if (zona == null) return
+        val o = obj(c, "destinos.json")
+        val k = key(zona)
+        val d = o.optJSONObject(k) ?: JSONObject().put("n", zona)
+        d.put("v", d.optInt("v", 0) + 1)
+        o.put(k, d)
+        save(c, "destinos.json", o.toString())
+    }
+
+    /** Tomaste el pedido: suma a tus zonas y, si era verde, cuenta como tomado para esa zona de destino. */
+    @Synchronized fun tomado(c: Context, origen: String?, destino: String?, eraVerde: Boolean) {
+        addTrip(c, origen, destino)
+        if (!eraVerde || destino == null) return
+        val o = obj(c, "destinos.json")
+        val k = key(destino)
+        val d = o.optJSONObject(k) ?: JSONObject().put("n", destino)
+        d.put("t", d.optInt("t", 0) + 1)
+        o.put(k, d)
+        save(c, "destinos.json", o.toString())
+    }
+
+    /**
+     * Una sola vez: pasa lo aprendido del historial viejo de pedidos (versiones 2.x) a los contadores
+     * por zona. El historial viejo no se usa más.
+     */
+    @Synchronized fun migrar(c: Context) {
+        if (getB(c, "migr_v3", false)) return
+        try {
+            val a = arr(c, "pedidos.json")
+            val o = obj(c, "destinos.json")
+            for (i in 0 until a.length()) {
+                val p = a.getJSONObject(i)
+                val dz = p.optString("d")
+                if (dz.isEmpty() || p.optInt("lv", 0) < 2) continue
+                val k = key(dz)
+                val d = o.optJSONObject(k) ?: JSONObject().put("n", dz)
+                d.put("v", d.optInt("v", 0) + 1)
+                if (p.optBoolean("acc")) d.put("t", d.optInt("t", 0) + 1)
+                o.put(k, d)
+            }
+            save(c, "destinos.json", o.toString())
+            for (n in listOf("pedidos.json", "pantallas.json", "geo.json")) file(c, n).delete()
+        } catch (e: Exception) { }
+        setB(c, "migr_v3", true)
     }
 
     fun zonasResumen(c: Context): String {
@@ -1672,99 +1579,16 @@ object Store {
         return sb.toString()
     }
 
-    fun clearZonas(c: Context) { file(c, "zonas.json").delete() }
-
-    // ---------- pantallas guardadas (para ajustar la lectura) ----------
-    @Synchronized fun saveSnap(c: Context, lines: List<String>, ok: Boolean) {
-        val a = arr(c, "pantallas.json")
-        val h = lines.joinToString("|").hashCode()
-        if (a.length() > 0 && a.getJSONObject(a.length() - 1).optInt("h") == h) return
-        val t = JSONArray()
-        for (l in lines.take(150)) t.put(l)
-        a.put(JSONObject().put("ts", System.currentTimeMillis()).put("h", h).put("ok", ok).put("t", t))
-        val out = JSONArray()
-        for (i in maxOf(0, a.length() - 8) until a.length()) out.put(a.get(i))
-        save(c, "pantallas.json", out.toString())
-    }
-
-    fun snapsTexto(c: Context): String {
-        val a = arr(c, "pantallas.json")
-        if (a.length() == 0) return "(ninguna todavía)"
-        val sb = StringBuilder()
-        for (i in a.length() - 1 downTo 0) {
-            val o = a.getJSONObject(i)
-            sb.append("--- ").append(hm(o.getLong("ts"))).append(if (o.optBoolean("ok")) " (pedido reconocido)" else " (no reconocido)").append(" ---\n")
-            val t = o.getJSONArray("t")
-            for (j in 0 until t.length()) sb.append(t.getString(j)).append("\n")
-        }
-        return sb.toString()
-    }
-
-    // ---------- pedidos ----------
-    private fun fin(v: Double): Double = if (v.isNaN() || v.isInfinite()) 0.0 else v
-    private var pedCache: List<JSONObject>? = null
-    private var pedMod = 0L
-
-    @Synchronized fun pedidos(c: Context): List<JSONObject> {
-        val f = file(c, "pedidos.json")
-        val m = f.lastModified()
-        val cached = pedCache
-        if (cached != null && m == pedMod) return cached
-        val a = arr(c, "pedidos.json")
-        val l = ArrayList<JSONObject>()
-        for (i in 0 until a.length()) l.add(a.getJSONObject(i))
-        pedCache = l
-        pedMod = m
-        return l
-    }
-
-    @Synchronized private fun guardarPedidos(c: Context, l: List<JSONObject>) {
-        val out = JSONArray()
-        for (o in l.takeLast(3000)) out.put(o)
-        save(c, "pedidos.json", out.toString())
-        pedCache = null
-    }
-
-    @Synchronized fun logPedido(c: Context, p: Pedido, e: Eval): Long {
-        val ts = System.currentTimeMillis()
-        val l = ArrayList(pedidos(c))
-        l.add(
-            JSONObject().put("ts", ts).put("price", p.price)
-                .put("km", fin(p.pKm + p.tKm)).put("min", p.pMin + p.tMin)
-                .put("pk", fin(p.pKm)).put("tk", fin(p.tKm)).put("pm", p.pMin)
-                .put("o", p.origin ?: "").put("d", p.dest ?: "").put("v", e.label)
-                .put("nh", fin(e.netoHora)).put("acc", false)
-                .put("pct", e.pct).put("lv", e.level).put("ef", p.efectivo).put("ptp", p.ptp)
-        )
-        guardarPedidos(c, l)
-        return ts
-    }
-
-    @Synchronized fun actualizarEval(c: Context, ts: Long, e: Eval) {
-        val l = pedidos(c)
-        val o = l.lastOrNull { it.getLong("ts") == ts } ?: return
-        o.put("pct", e.pct).put("lv", e.level).put("v", e.label)
-        guardarPedidos(c, l)
-    }
-
-    /** Marca un pedido como tomado o no (detectado o corregido a mano). */
-    @Synchronized fun setTomado(c: Context, ts: Long, acc: Boolean) {
-        val l = pedidos(c)
-        val o = l.lastOrNull { it.getLong("ts") == ts } ?: return
-        if (o.optBoolean("acc") == acc) return
-        o.put("acc", acc)
-        guardarPedidos(c, l)
-        if (acc) addTrip(c, o.optString("o").ifEmpty { null }, o.optString("d").ifEmpty { null })
-    }
-
-    fun ultimosPedidos(c: Context, n: Int): List<JSONObject> = pedidos(c).takeLast(n).reversed()
+    fun clearZonas(c: Context) { file(c, "zonas.json").delete(); file(c, "destinos.json").delete() }
 
     /** Borra lo que dejaron versiones viejas (combustible, jornada, informe). */
     fun limpiarViejo(c: Context) {
-        if (getB(c, "limpio_v2", false)) return
-        for (n in listOf("cargas.json", "tablero.json", "online.json", "pagos.json")) file(c, n).delete()
-        prefs(c).edit().remove("obj_h").remove("obj_km").remove("use_h").remove("use_km").remove("kml_manual").remove("tanque").apply()
-        setB(c, "limpio_v2", true)
+        if (!getB(c, "limpio_v2", false)) {
+            for (n in listOf("cargas.json", "tablero.json", "online.json", "pagos.json")) file(c, n).delete()
+            prefs(c).edit().remove("obj_h").remove("obj_km").remove("use_h").remove("use_km").remove("kml_manual").remove("tanque").apply()
+            setB(c, "limpio_v2", true)
+        }
+        migrar(c)
     }
 }
 EOF_ALVOLANTE
@@ -1773,6 +1597,7 @@ cat > 'proj/app/src/main/java/com/pablo/alvolante/Zonas.kt' <<'EOF_ALVOLANTE'
 package com.pablo.alvolante
 
 import android.content.Context
+import android.location.Address
 import android.location.Geocoder
 import android.os.Handler
 import android.os.Looper
@@ -1783,7 +1608,7 @@ import java.util.Locale
 
 internal class Poli(val nombre: String, val minX: Double, val minY: Double, val maxX: Double, val maxY: Double, val p: DoubleArray)
 
-/** Zonas peligrosas: polígonos oficiales de barrios populares (Ciudad y Provincia) guardados dentro de la app. */
+/** Zonas peligrosas: polígonos oficiales de barrios populares de la Ciudad, guardados dentro de la app. */
 object Zonas {
     @Volatile private var polis: List<Poli>? = null
     @Volatile private var cargando = false
@@ -1860,7 +1685,7 @@ object Zonas {
     }
 
     // ---------- ubicar direcciones (con caché) ----------
-    private fun cacheFile(c: Context) = File(c.filesDir, "geo.json")
+    private fun cacheFile(c: Context) = File(c.filesDir, "geo2.json")
     @Synchronized private fun cacheGet(c: Context, k: String): String? = try { JSONObject(cacheFile(c).readText()).optString(k, "").ifEmpty { null } } catch (e: Exception) { null }
     @Synchronized private fun cachePut(c: Context, k: String, v: String) {
         val o = try { JSONObject(cacheFile(c).readText()) } catch (e: Exception) { JSONObject() }
@@ -1869,46 +1694,128 @@ object Zonas {
         try { cacheFile(c).writeText(o.toString()) } catch (e: Exception) { }
     }
 
+    /** Punto ubicado: latitud, longitud y si cae en Capital (null si no se sabe). */
+    class Geo(val lat: Double, val lon: Double, val caba: Boolean?)
+
     @Suppress("DEPRECATION")
-    private fun ubicar(c: Context, q: String): DoubleArray? {
+    private fun ubicar(c: Context, q: String): Geo? {
         val k = Store.key(q)
         val cached = cacheGet(c, k)
         if (cached != null) {
             if (cached == "x") return null
             val parts = cached.split(",")
-            return doubleArrayOf(parts[0].toDouble(), parts[1].toDouble())
+            if (parts.size >= 3) return Geo(parts[0].toDouble(), parts[1].toDouble(), when (parts[2]) { "1" -> true; "0" -> false; else -> null })
         }
         return try {
             val r = Geocoder(c, Locale.forLanguageTag("es-AR")).getFromLocationName(q, 1)
             if (r != null && r.isNotEmpty()) {
-                cachePut(c, k, r[0].latitude.toString() + "," + r[0].longitude)
-                doubleArrayOf(r[0].latitude, r[0].longitude)
+                val a = r[0]
+                val cb = Lugar.cabaDe(a)
+                cachePut(c, k, a.latitude.toString() + "," + a.longitude + "," + (when (cb) { true -> "1"; false -> "0"; else -> "?" }))
+                Geo(a.latitude, a.longitude, cb)
             } else { cachePut(c, k, "x"); null }
         } catch (e: Exception) { null }
     }
 
-    /** Chequea origen y destino en segundo plano y avisa por cb en el hilo principal. */
+    /** Ubica origen y destino en segundo plano: Provincia, microcentro y zona peligrosa (solo Capital). */
     fun evaluar(c: Context, p: Pedido, cb: (Riesgo) -> Unit) {
         cargar(c)
-        if (!Geocoder.isPresent()) { cb(Riesgo(false, null, null, false, true)); return }
+        val provTexto = Lugar.cabaTexto(p.destAddr, p.dest)?.let { !it }
+        if (!Geocoder.isPresent()) { cb(Riesgo(false, null, provTexto, false)); return }
         Thread {
-            var o: String? = null
-            var d: String? = null
-            var cerca = false
-            var sinUbicar = false
+            var peligro: String? = null
+            var prov = provTexto
+            var micro = false
             for (i in 0..1) {
-                val q = Parser.geoQuery(if (i == 0) p.originAddr else p.destAddr)
-                if (q == null) { if (i == 1) sinUbicar = true; continue }
-                val ll = ubicar(c, q)
-                if (ll == null) { if (i == 1) sinUbicar = true; continue }
-                var tries = 0
-                while (polis == null && tries < 30) { Thread.sleep(100); tries++ }
-                val res = chequear(ll[0], ll[1])
-                if (res.first != null) { if (i == 0) o = res.first else d = res.first } else if (res.second) cerca = true
+                val addr = if (i == 0) p.originAddr else p.destAddr
+                val zona = if (i == 0) p.origin else p.dest
+                val q = Parser.geoQuery(addr) ?: continue
+                val g = ubicar(c, q) ?: continue
+                val enCaba = g.caba ?: Lugar.cabaTexto(addr, zona) ?: Lugar.dentroCaba(g.lat, g.lon)
+                if (i == 1) {
+                    if (g.caba != null) prov = !g.caba
+                    micro = Lugar.enMicrocentro(g.lat, g.lon)
+                }
+                if (enCaba && peligro == null) {
+                    var tries = 0
+                    while (polis == null && tries < 30) { Thread.sleep(100); tries++ }
+                    val res = chequear(g.lat, g.lon)
+                    if (res.first != null) peligro = res.first
+                }
             }
-            val r = Riesgo(false, o, d, cerca, sinUbicar && o == null && d == null)
+            val r = Riesgo(false, peligro, prov, micro)
             h.post { cb(r) }
         }.start()
+    }
+}
+
+/** Capital o Provincia, y el microcentro. */
+object Lugar {
+    private val BARRIOS = listOf(
+        "agronomia", "almagro", "balvanera", "barracas", "belgrano", "boedo", "caballito", "chacarita", "coghlan",
+        "colegiales", "constitucion", "flores", "floresta", "la boca", "boca", "la paternal", "paternal", "liniers",
+        "mataderos", "monte castro", "montserrat", "monserrat", "nueva pompeya", "pompeya", "nunez", "palermo",
+        "parque avellaneda", "parque chacabuco", "parque chas", "parque patricios", "puerto madero", "recoleta",
+        "retiro", "saavedra", "san cristobal", "san nicolas", "san telmo", "velez sarsfield", "versalles",
+        "villa crespo", "villa del parque", "villa devoto", "villa general mitre", "villa lugano", "villa luro",
+        "villa ortuzar", "villa pueyrredon", "villa real", "villa riachuelo", "villa santa rita", "villa soldati",
+        "villa urquiza", "microcentro", "barrio norte", "once", "abasto", "tribunales", "congreso", "las canitas",
+        "bajo belgrano", "bajo flores", "parque centenario", "distrito tecnologico", "botanico", "palermo chico",
+        "plaza de mayo", "catalinas", "barrio 31", "villa 31", "lugano", "soldati", "devoto", "urquiza", "ciudad autonoma de buenos aires"
+    )
+    private val cpCaba = Regex("\\bC1\\d{3}")
+    private val cpProv = Regex("\\b[B]\\d{4}")
+
+    /** Por el texto de DiDi: true Capital, false Provincia, null no se sabe. */
+    fun cabaTexto(addr: String?, zona: String?): Boolean? {
+        val u = (addr ?: "").uppercase()
+        if (u.contains("CABA") || u.contains("CAPITAL FEDERAL") || u.contains("CIUDAD AUTÓNOMA") || u.contains("CIUDAD AUTONOMA") || u.contains("CDAD")) return true
+        if (cpCaba.containsMatchIn(u)) return true
+        if (cpProv.containsMatchIn(u) || u.contains("PROVINCIA DE BUENOS AIRES") || u.contains("PCIA")) return false
+        if (zona == null) return null
+        if (zona.startsWith("CP ")) return true
+        val k = Store.key(zona)
+        if (k == "centro" || k.isEmpty()) return null
+        return BARRIOS.any { k == it || k.startsWith("$it ") }
+    }
+
+    /** Por lo que devuelve el buscador de direcciones de Android. */
+    fun cabaDe(a: Address): Boolean? {
+        val adm = Store.key(a.adminArea ?: "")
+        val sub = Store.key(a.subAdminArea ?: "")
+        val loc = Store.key(a.locality ?: "")
+        val cp = (a.postalCode ?: "").uppercase()
+        if (adm.contains("autonoma") || adm.contains("capital federal") || adm.contains("caba")) return true
+        if (cp.startsWith("C1")) return true
+        if (cp.startsWith("B")) return false
+        if (adm.contains("provincia") || sub.contains("partido")) return false
+        if (adm == "buenos aires") return if (loc == "buenos aires") true else if (loc.isNotEmpty()) false else null
+        return null
+    }
+
+    /** Último recurso: caja aproximada de la Capital (General Paz y Riachuelo). */
+    fun dentroCaba(lat: Double, lon: Double): Boolean = lat > -34.706 && lat < -34.527 && lon > -58.532 && lon < -58.335
+
+    /** Microcentro: Av. Córdoba, L. N. Alem / Paseo Colón, Av. Belgrano y la 9 de Julio. */
+    private val MICRO = doubleArrayOf(
+        -58.3815, -34.5990,
+        -58.3713, -34.5985,
+        -58.3688, -34.6040,
+        -58.3690, -34.6128,
+        -58.3808, -34.6131
+    )
+
+    fun enMicrocentro(lat: Double, lon: Double): Boolean {
+        var inside = false
+        val p = MICRO
+        val n = p.size / 2
+        var j = n - 1
+        for (i in 0 until n) {
+            val xi = p[2 * i]; val yi = p[2 * i + 1]; val xj = p[2 * j]; val yj = p[2 * j + 1]
+            if ((yi > lat) != (yj > lat) && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi) inside = !inside
+            j = i
+        }
+        return inside
     }
 }
 EOF_ALVOLANTE
@@ -1944,6 +1851,6 @@ cat > 'proj/app/src/main/res/xml/accessibility_config.xml' <<'EOF_ALVOLANTE'
     android:notificationTimeout="250"
     android:description="@string/a11y_desc" />
 EOF_ALVOLANTE
-# Zonas peligrosas: poligonos oficiales de barrios populares (Ciudad y Provincia de Buenos Aires)
+# Zonas peligrosas: poligonos oficiales de barrios populares de la Ciudad (solo Capital)
 timeout 300 python3 zonas.py || echo 'No se pudieron bajar las zonas'
 echo "Proyecto generado"
